@@ -1,0 +1,25 @@
+[Unit]
+Description=pamesh member node daemon (system unit)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pamesh
+Group=pamesh
+# StateDirectory=pamesh 与 RuntimeDirectory=pamesh 分别映射为 /var/lib/pamesh 与 /run/pamesh；
+# 请在 /etc/pamesh/node.toml 中配置 state_dir = "/var/lib/pamesh" 与 [api].socket = "/run/pamesh/api.sock"。
+StateDirectory=pamesh
+RuntimeDirectory=pamesh
+ExecStart=/usr/local/bin/pamesh daemon --config /etc/pamesh/node.toml
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

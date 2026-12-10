@@ -1,0 +1,43 @@
+[package]
+name = "pa-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Hub 客户端库：多路择优的连接层（conn）、不丢不重不乱序的信箱客户端（mailbox）、Relay 拨号（relay）"
+
+[dependencies]
+pa-proto = { workspace = true }
+futures-util = { workspace = true, features = ["sink"] }
+hex = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+subtle = { workspace = true }
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros"] }
+# wss：自己建 TCP（可以固定边缘 IP）、自己做 TLS（ring，和 pa-hub 一样不用 aws-lc-rs），再交给 tungstenite 握手
+tokio-rustls = { workspace = true }
+tokio-tungstenite = { workspace = true }
+# CancellationToken、TaskTracker（停的时候等后台的探测、建连、关闭收尾）
+tokio-util = { workspace = true }
+webpki-roots = { workspace = true }
+zeroize = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# 锁文件的 O_NOFOLLOW、geteuid 与零 TOCTOU 常规文件读取
+libc = { workspace = true }
+pa-fs-sec = { workspace = true }
+
+[dev-dependencies]
+# 成员认证的集成测试：名册、成员私钥（pa-hub 本来就依赖它）
+pa-e2e = { workspace = true }
+# 集成测试对着进程内的 pa-hub 跑（pa_hub::embed）
+pa-hub = { workspace = true, default-features = false }
+tokio = { workspace = true, features = ["full", "test-util"] }
+# TLS 的测试：自己签一个 CA 和 hub.test 的证书（pa-hub 的单测也用它，不多下载）
+rcgen = { workspace = true, features = ["pem"] }
+
+[lints]
+workspace = true

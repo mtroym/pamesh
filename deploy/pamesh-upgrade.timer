@@ -1,0 +1,17 @@
+[Unit]
+Description=Periodic signed upgrade check (pamesh-upgrade@pamesh)
+
+[Timer]
+# 默认驱动 pamesh-upgrade@pamesh.service（读取 /etc/pamesh-upgrade/pamesh.env）。
+# 安装脚本不装也不启用这个定时器：alpha 阶段自动升级默认关，要定期自动升级的机器自己装上并执行
+#   systemctl enable --now pamesh-upgrade.timer
+# 如需在同一主机定检多个组件，可通过 drop-in 覆盖 Unit=，
+# 或按需复制为 pamesh-upgrade@.timer 后分别执行 systemctl enable --now pamesh-upgrade@<component>.timer。
+Unit=pamesh-upgrade@pamesh.service
+OnBootSec=10min
+OnUnitActiveSec=6h
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

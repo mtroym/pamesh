@@ -1,0 +1,103 @@
+# pamesh 网络层的 Cargo workspace。成员按层拆（分层规则见 AGENTS.md 和 scripts/check-arch.py）：
+#   Layer 0   pa-proto：线上与原语契约（标识、Hub 帧、有界解码、成员认证、Relay、零分配 STUN）；
+#   Layer 0.5 pa-netenv：跨平台网卡枚举、路由表与路由事件、候选地址过滤；
+#             pa-fs-sec：Unix 文件系统安全原语（0700 目录、O_NOFOLLOW + fstat 0600 读取、原子落盘）；
+#             pa-updater：运行时签名自升级库（SemVer、Ed25519 签名清单、防降级、原子替换）；
+#   Layer 1   pa-e2e：端到端加密（身份、名册、配对、会话、信封），纯库，不碰网络；
+#   Layer 2   pa-link：成员之间的直接通道（Noise 握手和名册绑定、会话、多路通道和 credit；本机管道、Relay、QUIC 三种承载）；
+#             pa-client：到 Hub 的客户端库（多路择优连接、信箱、Relay 拨号）；
+#             pa-hub：Hub 服务端（信箱、Relay、成员认证、STUN、TURN）；库只公开 `embed`，给测试进程内起 Hub；
+#   Layer 3   pa-gate：应用安全网关，独占 pa-link 的 LinkHost / LinkNode，按 (net, 本地身份, 服务, 对端) 判策略，不重导出 pa-link；
+#   Layer 3.5 pamesh-runtime：可嵌入的成员组网运行时（Hub 长连接、名册热追平、fail-closed 健康看守），经 pa-gate 使用链路；
+#   应用层    pamesh：单一二进制（守护进程、Hub 角色、名册 CLI 与网络诊断），经 pamesh-runtime 与 pa-gate 使用链路，禁直接依赖 pa-link；
+#   工具      linkprobe：真网络验收和诊断用的探针，只作为开发工具，不发布。
+# 经 exclude 剥离、有独立 Cargo.lock 的：
+#   pa-interop-tests：STUN/TURN/WebRTC 互操作黑盒测试（依赖 webrtc-rs），不进默认 CI。
+# Cargo.lock 和 rustfmt.toml 都在这一级，所有成员共用。
+[workspace]
+resolver = "3"
+members = [
+    "pa-proto", "pa-netenv", "pa-fs-sec", "pa-updater",
+    "pa-e2e", "pa-client", "pa-link", "pa-hub", "pa-gate",
+    "pamesh-runtime", "pamesh", "linkprobe",
+]
+exclude = ["pa-interop-tests"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/mtroym/pamesh"
+publish = false
+
+[workspace.dependencies]
+# 仓库内 crate（path 依赖也走 workspace 继承，成员里写 `{ workspace = true }`）
+pa-client = { path = "pa-client" }
+pa-e2e = { path = "pa-e2e" }
+pa-fs-sec = { path = "pa-fs-sec" }
+pa-gate = { path = "pa-gate" }
+pa-hub = { path = "pa-hub", default-features = false }
+pa-link = { path = "pa-link" }
+pa-netenv = { path = "pa-netenv" }
+pa-proto = { path = "pa-proto" }
+pa-updater = { path = "pa-updater" }
+pamesh-runtime = { path = "pamesh-runtime" }
+
+# 外部 crate：成员的外部直接依赖一律从这里继承（scripts/check-arch.py 机检）
+aes-gcm = { version = "0.11.1", features = ["zeroize"] }
+async-trait = "0.1.92"
+axum = { version = "0.8.9", features = ["ws"] }
+base64 = "0.22.1"
+bytes = "1.12.2"
+clap = { version = "4.6.8", features = ["derive", "env"] }
+curve25519-dalek = "5.0.0"
+data-encoding = "2.11.1"
+ed25519-dalek = "3.0.0"
+form_urlencoded = "1.2.2"
+futures-util = "0.3.34"
+getrandom = "0.4.3"
+hex = "0.4.3"
+hkdf = "0.13.0"
+hmac = "0.13.0"
+hpke = { version = "0.15.1", default-features = false, features = ["alloc", "getrandom", "x25519", "aes", "hkdfsha2"] }
+humantime = "2.4.0"
+hyper = { version = "1.12.0", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+libc = "0.2.191"
+md-5 = "0.10.6"
+pem = "3.0.6"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rand = "0.10.4"
+rcgen = { version = "0.13.2", default-features = false, features = ["ring"] }
+ring = "0.17.14"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+rustls-acme = { version = "0.15.4", default-features = false, features = ["ring", "tokio", "tower", "webpki-roots", "tls12"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+snow = "0.10"
+socket2 = { version = "0.6.5", features = ["all"] }
+subtle = "2.6.1"
+tempfile = "3"
+thiserror = "2"
+tokio = "1.54.1"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["handshake"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+toml = { version = "1.0", default-features = false, features = ["parse", "display", "serde"] }
+tower = { version = "0.5.3", features = ["util"] }
+tracing = "0.1.44"
+tungstenite = { version = "0.29.0", default-features = false }
+webpki-roots = "1.0.12"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }
+x509-parser = "0.18.1"
+zeroize = "1.9.2"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"

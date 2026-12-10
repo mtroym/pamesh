@@ -1,0 +1,31 @@
+# 架构基线
+#
+# 这里登记的都是“历史已经存在、尚待后续清零”的项。规则只有一条：
+# 只降不升。scripts/check-arch.py --staged 会对比 HEAD 里的本文件，任何数值变大或
+# 新增基线条目都会拦下；清零后删掉对应条目。
+#
+# 现状：下列各节全部为空（没有存量欠账）。各节的含义：
+# - [webrtc_direct]：核心 workspace 成员对 webrtc / rtc 的直接依赖（互操作测试放 pa-interop-tests）；
+# - [unsafe_forbid]：受控 crate 缺 #![forbid(unsafe_code)] 的存量；
+# - [direct_multi_major]：直接依赖的多主版本存量；
+# - [inline_tests]：超过 150 行的内联 #[cfg(test)] 块；
+# - [prod_lines]：超过生产行数上限的文件（入口/胶水 600，其余 1000）；
+# - [lock_into_inner]：生产代码里 `.into_inner(` 的存量（受控 crate 硬上限 0，禁止新增条目）；
+# - [live_spec_refs]：活规范（README.md、AGENTS.md、docs/specs/）里行号和本地笔记目录引用的行数。
+
+stage = 2
+guard_version = 3
+
+[webrtc_direct]
+
+[unsafe_forbid]
+
+[direct_multi_major]
+
+[inline_tests]
+
+[prod_lines]
+
+[lock_into_inner]
+
+[live_spec_refs]

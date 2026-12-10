@@ -1,0 +1,43 @@
+[package]
+name = "linkprobe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "真网络验收和诊断用的最小 linkprobe：测试名册、回显和定速吞吐、每秒一行 JSONL，加 ping --until-direct 和 udpcheck（UDP 丢包、RTT、抖动、srflx）"
+
+# 依赖都是 workspace 里已经有的版本，不加新 crate。正常构建不开 pa-link 的 test-hooks（生产规则原样生效）。
+[dependencies]
+pa-client = { workspace = true }
+pa-e2e = { workspace = true }
+pa-gate = { workspace = true }
+pa-link = { workspace = true }
+pa-netenv = { workspace = true }
+pa-updater = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+clap = { workspace = true }
+hex = { workspace = true }
+humantime = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net", "signal"] }
+tokio-util = { workspace = true }
+# --log 用的最小 subscriber（src/log.rs）；tracing 已经在 workspace 里（pa-link、pa-gate 用的同一个版本）
+tracing = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+# 冒烟测试在进程内起真的 pa-hub（pa_hub::embed），照 pa-gate 测试的做法
+pa-hub = { workspace = true }
+# ping --until-direct 的冒烟测试要在回环上换上直连：pa-link 的 test-hooks 才有 `direct.allow_loopback`。只在 cargo test 时开
+# （命令行的二进制、release 构建都不带），测试里通过 `NodeOpts::host_tweak` 打开，别的测试还是生产规则
+pa-link = { workspace = true, features = ["test-hooks"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

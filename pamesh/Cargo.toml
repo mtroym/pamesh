@@ -1,0 +1,54 @@
+[package]
+name = "pamesh"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "pamesh 单一二进制：节点守护进程、Hub 角色、名册管理与网络诊断"
+
+[features]
+default = ["hub", "link"]
+hub = ["dep:pa-hub"]
+link = []
+
+[[bin]]
+name = "pamesh"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+hex = { workspace = true }
+humantime = { workspace = true }
+pa-client = { workspace = true }
+pa-e2e = { workspace = true }
+pa-fs-sec = { workspace = true }
+pa-gate = { workspace = true }
+pa-hub = { workspace = true, optional = true, features = ["direct-tls", "stun", "turn"] }
+pa-netenv = { workspace = true }
+pa-proto = { workspace = true }
+pa-updater = { workspace = true }
+pamesh-runtime = { workspace = true }
+pem = { workspace = true }
+rand = { workspace = true }
+rcgen = { workspace = true, features = ["pem"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+socket2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tokio-util = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+base64 = { workspace = true }
+pa-fs-sec = { workspace = true, features = ["test-support"] }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,37 @@
+# 架构豁免清单
+#
+# 只登记“当前上游生态确实存在跨主版本传递依赖、但受控且不可随意扩散”的既有例外。
+# 新增豁免必须先改这里，并在提交说明里写清根因与收敛条件。
+# scripts/check-arch.py 会对 Cargo.lock 全量 [[package]] 做精确比对：任何未登记的
+# 新多主版本 crate 或未登记的新主版本号一律硬拦截。
+
+[layer2_dev_deps]
+# Layer 2 引擎之间原则上开发依赖也不能互相拉。这里仅保留既有进程内集成测试豁免；
+# 需要 pa-hub 和 pa-link 一起跑的互操作测试放在 pa-interop-tests。
+"pa-client -> pa-hub" = "进程内集成测试（pa_hub::embed）；已强制设置 default-features = false（check-arch.py 机检）"
+
+[transitive_multi_major]
+# Cargo.lock 全量传递多主版本精确白名单（与当前干净锁文件 1:1 对齐）。
+aead = { versions = ["0.5", "0.6"], reason = "snow 0.10 传递 aes-gcm 0.10/chacha20poly1305 0.10（0.5），pa-e2e/hpke 使用 aes-gcm 0.11（0.6）" }
+aes = { versions = ["0.8", "0.9"], reason = "aes-gcm 0.10（snow 0.10）依赖 0.8，aes-gcm 0.11（pa-e2e/hpke）依赖 0.9" }
+aes-gcm = { versions = ["0.10", "0.11"], reason = "snow 0.10（pa-link Noise）锁 0.10，pa-e2e 与 hpke 0.15 使用 0.11" }
+block-buffer = { versions = ["0.10", "0.12"], reason = "digest 0.10 依赖 0.10，cipher 0.5/digest 0.11 依赖 0.12" }
+chacha20 = { versions = ["0.9", "0.10"], reason = "snow 0.10 -> chacha20poly1305 0.10 依赖 0.9，rand 0.10 依赖 0.10" }
+cipher = { versions = ["0.4", "0.5"], reason = "aes-gcm 0.10/chacha20 0.9 依赖 0.4，aes-gcm 0.11 依赖 0.5" }
+cpufeatures = { versions = ["0.2", "0.3"], reason = "curve25519-dalek 4/aes 0.8/sha2 0.10 依赖 0.2，curve25519-dalek 5/aes 0.9/sha2 0.11 依赖 0.3" }
+crypto-common = { versions = ["0.1", "0.2"], reason = "RustCrypto 旧版（aead 0.5/digest 0.10）依赖 0.1，新版（aead 0.6/digest 0.11）依赖 0.2" }
+ctr = { versions = ["0.9", "0.10"], reason = "aes-gcm 0.10 依赖 0.9，aes-gcm 0.11 依赖 0.10" }
+curve25519-dalek = { versions = ["4", "5"], reason = "snow 0.10 锁 4，pa-e2e/pa-updater/ed25519-dalek 3/x25519-dalek 3/hpke 0.15 使用 5" }
+digest = { versions = ["0.10", "0.11"], reason = "md-5 0.10（TURN）、sha1 0.10（tungstenite）及 snow 0.10（sha2/blake2 0.10）依赖 0.10，sha2 0.11/hmac 0.13 依赖 0.11" }
+fiat-crypto = { versions = ["0.2", "0.3"], reason = "curve25519-dalek 4 依赖 0.2，curve25519-dalek 5 依赖 0.3" }
+getrandom = { versions = ["0.2", "0.3", "0.4"], reason = "ring 0.17 传递 0.2，snow 0.10/rand_core 0.9 传递 0.3，workspace/rand 0.10/hpke 0.15/quinn-proto 0.11 使用 0.4" }
+ghash = { versions = ["0.5", "0.6"], reason = "aes-gcm 0.10 依赖 0.5，aes-gcm 0.11 依赖 0.6" }
+inout = { versions = ["0.1", "0.2"], reason = "cipher 0.4 依赖 0.1，aead 0.6/cipher 0.5 依赖 0.2" }
+polyval = { versions = ["0.6", "0.7"], reason = "ghash 0.5 依赖 0.6，ghash 0.6 依赖 0.7" }
+r-efi = { versions = ["5", "6"], reason = "getrandom 0.3 目标条件依赖 5，getrandom 0.4 目标条件依赖 6" }
+rand = { versions = ["0.9", "0.10"], reason = "tungstenite 0.29 依赖 0.9，workspace 与 quinn-proto 0.11 使用 0.10" }
+rand_core = { versions = ["0.9", "0.10"], reason = "rand 0.9 依赖 0.9，rand 0.10/getrandom 0.4/hpke 0.15 依赖 0.10" }
+sha2 = { versions = ["0.10", "0.11"], reason = "snow 0.10 锁 0.10，workspace/ed25519-dalek 3/hpke 0.15 使用 0.11" }
+syn = { versions = ["2", "3"], reason = "编译期过程宏生态过渡（asn1-rs/tracing-attributes/zeroize_derive 用 2，clap/serde/tokio-macros/thiserror/async-trait 用 3）" }
+universal-hash = { versions = ["0.5", "0.6"], reason = "polyval 0.6/poly1305 0.8 依赖 0.5，polyval 0.7 依赖 0.6" }
+windows-sys = { versions = ["0.52", "0.61"], reason = "mio/socket2/tokio/anstyle 跨平台目标条件依赖不同版本" }

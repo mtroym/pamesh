@@ -1,0 +1,21 @@
+[package]
+name = "pa-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Layer 0 权威线上与原语契约 SSOT：身份原语、Hub 帧、零 AST 有界解码、成员认证 v1/v2、Relay 与零分配 STUN"
+
+[dependencies]
+# 和 pa-hub 用同一个版本：STANDARD 引擎要求标准填充、不许多余比特和空白，正好是协议要求的
+base64 = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# Relay 的 jh = SHA-256(j)
+sha2 = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,58 @@
+[Unit]
+Description=pa-hub instance (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=yes
+StateDirectory=pa-hub-%i
+LoadCredential=admin-token:/etc/pa-hub/%i/admin-token
+EnvironmentFile=-/etc/pa-hub/%i/env
+# 每个实例单独一个目录与库（StateDirectory=pa-hub-%i），严禁跨实例共享 SQLite 库。
+# /etc/pa-hub/%i/env 必须提供 PA_HUB_LISTEN（如 127.0.0.1:18710）和 PA_HUB_ADMIN_LISTEN（如 127.0.0.1:18711），
+# 均须为字面量回环地址（缺省或为空会导致 pa-hub 启动报错退出）；
+# --net、--hub-id、--net-home（仅权威 home 实例启用，备 Hub 不加）、--tls-cert-file/--tls-key-file（或 --acme-*）、
+# --origins（要放行别的域名下的网页前端时才配；默认空 = 放行没有 Origin 头的请求和同源请求，同源靠 Host 头判断）由 PA_HUB_ARGS 提供；
+# 注意：DynamicUser=yes 无法直接读取 /etc/pa-hub/%i/ 下 root:root 0600 私钥，且 LoadCredential=（%d/）在 SIGHUP 热重载时不会刷新；
+# 如需零停机 SIGHUP / mtime 静态证书热换证，请将 0600 私钥放入实例专属目录 /var/lib/private/pa-hub-%i/（由 StateDirectory=pa-hub-%i 托管），
+# 或通过 drop-in 将 DynamicUser=no 切换为固定系统用户（User=pa-hub-%i）；若绑定 80/443 特权端口，需额外补 CAP_NET_BIND_SERVICE。
+# 运维接口 /hub/stats、/hub/version 与 POST /hub/upgrade 固定挂在独立回环口 --admin-listen，走 Authorization: Bearer（禁 URL ?k=）。
+# --stun-listen：Hub 自带的 STUN 应答（UDP 3478，pa-hub/src/stun.rs）。pamesh daemon 把名册里 Hub 自带的
+# STUN 当作成员默认 STUN 链的第一级（见 CHANGELOG）：
+# 按目的地选出口的网络里，问第三方公共 STUN 拿到的出口不一定是往 Hub 方向走的那个。要在防火墙放行入站 UDP 3478；
+# 只经 SSH 管道或 Cloudflare Tunnel 这类 TCP 隧道接入的 Hub 对成员不可达，可以删掉这一项。
+# 只开 IPv4（0.0.0.0）；要 IPv6 时改成 0.0.0.0:3478,[::]:3478（IPV6_V6ONLY，两个绑同一个端口）。绑不上（端口被占）只在
+# stderr 和事件 stun_err（op=bind）里报，Hub 照常。3478 不是特权端口，不用额外的 Capability。
+ExecStart=/usr/local/bin/pa-hub serve \
+  --listen ${PA_HUB_LISTEN} \
+  --admin-listen ${PA_HUB_ADMIN_LISTEN} \
+  --admin-token-file %d/admin-token \
+  --events /var/lib/pa-hub-%i/events.jsonl \
+  --hub-db /var/lib/pa-hub-%i/hub.db \
+  --stun-listen 0.0.0.0:3478 \
+  $PA_HUB_ARGS
+ExecReload=/bin/kill -HUP $MAINPID
+# 停机最长约 9 秒：1001 握手 3 秒 + 等所有连接退出 3 秒 + 关库以后等 linger 3 秒，再加关库时 checkpoint 的时间，15 秒足够
+# （lib.rs 在编译期查这几项加起来比 TimeoutStopSec 少 5 秒以上，改这里要一起改 lib.rs 的 TIMEOUT_STOP；
+# 单测 timeout_stop_matches_deploy 核对这里写的和 lib.rs 的一样）。
+TimeoutStopSec=15
+# fd：pa-hub 启动时会把软上限提到硬上限，这里再显式给一个，不依赖 systemd 的默认值（软上限 1024）。
+LimitNOFILE=65536
+# glibc 的 malloc 默认最多开「8 × 核数」个 arena；tokio 的阻塞线程池（报表、SQLite）里每个线程都可能用上自己的 arena，
+# 碎片会把 RSS 撑高。限成 2 个，这个规模下性能没差别（pa-hub/stress/stress-run.sh 也设了同样的值）。
+Environment=MALLOC_ARENA_MAX=2
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+# 默认硬化姿态下 /usr/local/bin 只读，推荐使用 deploy/pamesh-upgrade@.service + deploy/pamesh-upgrade.timer 升级（改 PA_UPGRADE_COMPONENT / PA_UPGRADE_EXE）；
+# 如需进程内自升级（--auto-upgrade-manifest / POST /hub/upgrade），须改为固定系统用户并将专属二进制目录加入 ReadWritePaths=。
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# 内存上限：pa-hub 的预算按 128M 算、按 128M 测（压测脚本见 pa-hub/stress/），这里多给到 192M，给没测到的组合和真实流量留余量。
+MemoryMax=192M
+# 证书缓存、库和事件文件只有服务自己能读（pa-hub 写证书缓存时本来就用 0600，这里兜底）。
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

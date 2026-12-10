@@ -1,0 +1,19 @@
+[package]
+name = "pa-netenv"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "跨 crate 网络环境底层原语：本机网卡枚举、IPv6 地址标志、系统路由表查询、OS 路由事件监听与候选地址过滤"
+
+[features]
+# 测试钩子：仅在测试构建开放 `Filter::allow_loopback`（生产构建默认关闭，守住「生产上的候选不含回环地址」这条红线）。
+test-hooks = []
+
+[dependencies]
+libc = { workspace = true }
+
+[lints]
+workspace = true

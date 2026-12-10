@@ -1,0 +1,11 @@
+# actionlint 的配置：scripts/check-workflows.py 显式传这份；在仓库里直接跑 `actionlint` 也会读它。
+
+# null 表示不检查 `vars.*` 的名字（仓库变量在 GitHub 上配，这里不列）。
+config-variables: null
+
+paths:
+  .github/workflows/**/*.{yml,yaml}:
+    ignore:
+      # 只关 shellcheck 的 style 级（例如 SC2129：建议把连续几次 `>> file` 合成 `{ …; } >> file`），
+      # info、warning、error 级照报。style 级只是写法建议，不影响脚本行为。
+      - 'shellcheck reported issue in this script: SC\d+:style:'

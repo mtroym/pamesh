@@ -1,0 +1,56 @@
+[Unit]
+Description=Signed binary upgrade helper (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+StateDirectory=pamesh-upgrade/%i
+StateDirectoryMode=0700
+# 配置文件 /etc/pamesh-upgrade/%i.env（建议 root:root 0600）必填变量：
+#   PA_UPGRADE_MANIFEST_URL=https://releases.example.com/pamesh/alpha/release-manifest.json   # 要指向随新版更新的清单地址，钉死某一版就永远只查那一版
+#   PA_UPGRADE_PUBKEY_FILE=/etc/pamesh-upgrade/release-pubkey.hex   # 或设置 PA_UPGRADE_PUBKEY=<64-hex> / PAMESH_RELEASE_PUBLIC_KEY=<64-hex>
+#   PA_UPGRADE_COMPONENT=pamesh                                 # 清单里的组件名
+#   PA_UPGRADE_EXE=/usr/local/bin/pamesh
+# 可选变量：
+#   PA_UPGRADE_CHANNEL=alpha                                    # 不设就用 `pamesh upgrade apply` 自己的默认渠道
+#   PA_UPGRADE_RESTART_UNIT=pamesh-node.service                 # 仅在本次实际安装新版本（"status": "applied"）时执行 try-restart
+#   PA_BIN=/usr/local/bin/pamesh                                # 执行 `upgrade apply` 的命令行工具，默认 /usr/local/bin/pamesh
+#                                                               # （名册 CLI 的子命令，随 pamesh 二进制发布；发布前这份单元只是模板）
+#
+# 设计说明：长期运行的服务（如 pamesh-node、pamesh-hub）默认保持
+# ProtectSystem=strict 与只读 /usr/local/bin（零进程内自改写权限）；由本受控 oneshot 单元按需执行
+# Ed25519 验签、防降级棘轮核验、AMFI/ETXTBSY 安全新 inode 原子替换，并在替换成功后触发目标服务优雅重启。
+EnvironmentFile=/etc/pamesh-upgrade/%i.env
+ExecStart=/bin/sh -eu -c '\
+  pa_bin="$${PA_BIN:-/usr/local/bin/pamesh}"; \
+  state_dir="/var/lib/pamesh-upgrade/$1"; \
+  set -- --json upgrade apply \
+    --manifest-url "$$PA_UPGRADE_MANIFEST_URL" \
+    --component "$$PA_UPGRADE_COMPONENT" \
+    --exe "$$PA_UPGRADE_EXE" \
+    --state-dir "$$state_dir"; \
+  if [ -n "$${PA_UPGRADE_CHANNEL:-}" ]; then \
+    set -- "$$@" --channel "$$PA_UPGRADE_CHANNEL"; \
+  fi; \
+  if [ -n "$${PA_UPGRADE_PUBKEY_FILE:-}" ]; then \
+    set -- "$$@" --pubkey-file "$$PA_UPGRADE_PUBKEY_FILE"; \
+  elif [ -n "$${PA_UPGRADE_PUBKEY:-}" ]; then \
+    set -- "$$@" --pubkey "$$PA_UPGRADE_PUBKEY"; \
+  fi; \
+  out="$$( "$$pa_bin" "$$@" )"; \
+  printf "%%s\\n" "$$out"; \
+  if printf "%%s\\n" "$$out" | grep -Eq "\\\"status\\\"[[:space:]]*:[[:space:]]*\\\"applied\\\""; then \
+    if [ -n "$${PA_UPGRADE_RESTART_UNIT:-}" ]; then \
+      systemctl try-restart $$PA_UPGRADE_RESTART_UNIT; \
+    fi; \
+  fi' _ "%i"
+TimeoutStartSec=180
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/usr/local/bin /var/lib/pamesh-upgrade
+UMask=0022

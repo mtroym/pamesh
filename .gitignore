@@ -1,0 +1,26 @@
+# 构建产物与 Python 字节码缓存
+/bin/
+/pa
+*.test
+target/
+__pycache__/
+*.py[cod]
+
+# soak / 本地状态：里面有测试名册的钥匙、恢复密钥、游标和日志，一律不进仓库
+.soak/
+.mvp/
+*.db
+*.db-shm
+*.db-wal
+*.jsonl
+*.env
+.env*
+
+# 工具与多 agent 临时工作目录
+.omc/
+.claude/
+.pi/
+.field-guide/
+.herd-dispatch/
+.herd-swarm/
+.DS_Store

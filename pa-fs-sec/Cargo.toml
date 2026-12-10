@@ -1,0 +1,26 @@
+[package]
+name = "pa-fs-sec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Unix 文件系统安全原语（0700 目录、O_NOFOLLOW + fstat 0600 敏感读取与 CSPRNG 临时文件原子写入）"
+
+[features]
+# 测试辅助（`test_support` 模块：写可执行文件时本进程不持有写句柄，避开 Linux 的 ETXTBSY）。
+# 只在各 crate 的 [dev-dependencies] 里打开，生产构建不编。
+test-support = []
+
+[dependencies]
+getrandom = { workspace = true }
+libc = { workspace = true }
+thiserror = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

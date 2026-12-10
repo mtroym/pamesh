@@ -1,0 +1,47 @@
+[package]
+name = "pa-link"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# 只在测试里用的钩子（用真套接字测 QUIC 承载、在进程内跑端到端）：`LinkNode::inject_attempt`、承载的故障注入和限速、
+# 假的名册、信令、网卡，`vnet`（内存里的 UDP 网络、NAT 模拟、假 STUN）。
+# 生产构建里没有这些。
+test-hooks = ["pa-netenv/test-hooks"]
+
+[dependencies]
+pa-netenv = { workspace = true }
+pa-proto = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+hex = { workspace = true }
+hkdf = { workspace = true }
+hmac = { workspace = true }
+# 平台调用（transport/udp.rs 的 IPV6_ADDR_PREFERENCES 与 netenv/tests.rs）：workspace 里本来就有（tokio、socket2 都用它）。
+libc = { workspace = true }
+quinn = { workspace = true }
+rand = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+snow = { workspace = true }
+socket2 = { workspace = true }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
+tracing = { workspace = true }
+x25519-dalek = { workspace = true }
+zeroize = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+pa-netenv = { workspace = true, features = ["test-hooks"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

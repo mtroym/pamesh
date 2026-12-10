@@ -1,0 +1,27 @@
+[package]
+name = "pamesh-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "可嵌入的成员组网运行时：Hub 长连接、名册热追平与 fail-closed 健康看守（不直接依赖 pa-link）"
+
+[dependencies]
+pa-client = { workspace = true }
+pa-e2e = { workspace = true }
+pa-fs-sec = { workspace = true }
+pa-gate = { workspace = true }
+pa-proto = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full", "test-util"] }
+
+[lints]
+workspace = true

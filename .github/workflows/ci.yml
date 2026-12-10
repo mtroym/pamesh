@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+# 仓库私有期间不跑 CI（每个 job 都带同一个条件），免得每次推送都空转或扣额度；私有期的门禁由提交者自己跑 scripts/verify.sh。
+# 转公开以后条件自动成立，不用改这份文件。workflow_dispatch 是手动触发的入口，私有期手动触发照常跑。
+jobs:
+  fmt-and-arch:
+    name: Format & architecture guardrails
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # check-arch.py --all 要和 PR 的 merge-base 或 push 前的提交比基线
+          fetch-depth: 0
+
+      - name: Setup rustfmt
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run architecture guardrails
+        env:
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+        run: python3 scripts/check-arch.py --all --verbose
+
+      - name: Check third-party license list and notices
+        run: python3 scripts/third-party-licenses.py --check
+
+  rust-workspace:
+    name: Clippy, doc & test
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo workspace
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "rust-workspace"
+
+      - name: Clippy (workspace and feature matrix)
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy -p pa-hub --no-default-features --all-targets --locked -- -D warnings
+          cargo clippy -p pa-hub --no-default-features --features turn --all-targets --locked -- -D warnings
+          cargo clippy -p pamesh --no-default-features --features link --all-targets --locked -- -D warnings
+
+      - name: Check rustdoc intra-doc links
+        env:
+          RUSTDOCFLAGS: "-D rustdoc::broken-intra-doc-links"
+        run: |
+          cargo doc --workspace --no-deps --locked
+          rm -rf target/doc
+
+      - name: Test workspace
+        run: cargo test --workspace --no-fail-fast --locked -- --test-threads=2
+
+      - name: Test pa-hub & pamesh feature matrix
+        run: |
+          cargo test -p pa-hub --no-default-features --no-fail-fast --locked -- --test-threads=2
+          cargo test -p pa-hub --no-default-features --features turn --no-fail-fast --locked -- --test-threads=2
+          cargo test -p pamesh --no-default-features --features link --no-fail-fast --locked -- --test-threads=2
+
+  macos-smoke:
+    name: macOS smoke (pa-fs-sec, pa-netenv, pa-updater, pa-link bind-if)
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Cache Cargo macOS
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "macos-smoke"
+
+      - name: Test platform code and the updater on macOS
+        run: cargo test -p pa-fs-sec -p pa-netenv -p pa-updater --no-fail-fast --locked
+
+      # pa-link 绑网卡的 macOS 分支（IPV6_BOUND_IF / IP_BOUND_IF、ENXIO）只有在 macOS 上才跑得到：
+      # transport::udp::tests::bind_if 5 个 + tests::bindif 3 个，共 8 个；改了测试名要同步改这两个过滤
+      - name: Test pa-link bind-interface on macOS
+        # 过滤串里有 `:: `（冒号加空格），写成普通标量会被当成映射分隔符、整份工作流解析失败，所以用块标量
+        run: |
+          cargo test -p pa-link --lib --locked -- transport::udp::tests::bind_if:: tests::bindif::

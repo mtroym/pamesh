@@ -1,0 +1,39 @@
+[Unit]
+Description=pamesh isolated Hub worker (system unit)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=pamesh-hub
+LoadCredential=hub-token:/etc/pamesh/hub-token
+Environment=PAMESH_HUB_LISTEN=127.0.0.1:18800
+Environment=PAMESH_HUB_STUN_LISTEN=0.0.0.0:3478
+EnvironmentFile=-/etc/pamesh/hub.env
+# /etc/pamesh/hub.env 可覆写 PAMESH_HUB_LISTEN（默认 127.0.0.1:18800，须字面量回环）、PAMESH_HUB_STUN_LISTEN（默认 0.0.0.0:3478），
+# 或追加额外参数 PAMESH_HUB_ARGS（如 --direct-listen [::]:8443 --tls-cert-file ... --tls-key-file ...；如需多成员隔离/名额可再传 --net/--hub-id）。
+# 注意：DynamicUser=yes 下 LoadCredential=（%d/）不支持 SIGHUP 热换证，也无法直接读取 root:root 0600 私钥；
+# 如需静态证书 SIGHUP/mtime 零停机热重载，请通过 drop-in 将 DynamicUser=no 切换为固定系统用户（User=pamesh-hub），把 0600 证书私钥放入专属目录 /var/lib/pamesh-hub/tls/。
+ExecStart=/usr/local/bin/pamesh hub-worker serve \
+  --listen ${PAMESH_HUB_LISTEN} \
+  --hub-db /var/lib/pamesh-hub/hub.db \
+  --events /var/lib/pamesh-hub/events.jsonl \
+  --token-file %d/hub-token \
+  --stun-listen ${PAMESH_HUB_STUN_LISTEN} \
+  $PAMESH_HUB_ARGS
+ExecReload=/bin/kill -HUP $MAINPID
+TimeoutStopSec=15
+LimitNOFILE=65536
+Environment=MALLOC_ARENA_MAX=2
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=192M
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

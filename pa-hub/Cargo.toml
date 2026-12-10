@@ -1,0 +1,84 @@
+[package]
+name = "pa-hub"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+default = ["direct-tls", "stun", "turn", "auto-upgrade"]
+auto-upgrade = ["dep:pa-updater"]
+direct-tls = ["dep:async-trait", "dep:rustls-acme", "dep:tokio-rustls", "dep:pem", "dep:x509-parser", "dep:webpki-roots"]
+stun = []
+turn = ["dep:md-5"]
+
+[[bin]]
+name = "pa-hub"
+path = "src/main.rs"
+
+[[bin]]
+name = "hubstress"
+path = "src/bin/hubstress.rs"
+required-features = ["direct-tls"]
+
+[dependencies]
+# 自己实现 rustls-acme 的证书缓存（0600、临时文件 + rename）要用它的 async_trait
+async-trait = { workspace = true, optional = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+clap = { workspace = true }
+form_urlencoded = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+humantime = { workspace = true }
+# 启动时把 fd 软上限提到硬上限（systemd 默认软上限 1024）
+libc = { workspace = true }
+# TURN 的长期凭据密钥（MD5，RFC 8489 §9.2.2），仅在 turn 特性下启用；ring 同时用于 PAR2 Ed25519 成员认证与 TURN HMAC
+md-5 = { workspace = true, optional = true }
+ring = { workspace = true }
+# 按名册成员密钥认证（docs/specs/hub-protocol.md §2 第 7 步）：pa-e2e 重放名册、验签，pa-proto 统一帧/校验/认证/STUN 契约，pa-fs-sec 统一安全文件读写
+pa-e2e = { workspace = true }
+pa-fs-sec = { workspace = true }
+pa-proto = { workspace = true }
+# 运行时 Ed25519 签名自升级（仅在 auto-upgrade 特性下启用，保持 default-features = false 精简）
+pa-updater = { workspace = true, optional = true }
+# 读缓存里的证书看还有多久过期（rustls-acme 自己也用这两个）
+pem = { workspace = true, optional = true }
+rand = { workspace = true }
+rusqlite = { workspace = true }
+# 直连入口的证书（Let's Encrypt，HTTP-01）；用 ring，不用要 cmake 的 aws-lc-rs
+rustls-acme = { workspace = true, optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+# accept 之后开 TCP keepalive 和 TCP_NODELAY（with_retries 要 all）
+socket2 = { workspace = true }
+subtle = { workspace = true }
+tokio = { workspace = true, features = ["full"] }
+tokio-rustls = { workspace = true, optional = true }
+# 停机时等连接任务、linger 任务退出（`TaskTracker`）
+tokio-util = { workspace = true }
+tower = { workspace = true }
+# 只为了从 axum 的错误里认出「消息太大」（和 axum 用的是同一个版本）
+tungstenite = { workspace = true }
+x509-parser = { workspace = true, optional = true }
+# hubstress（src/bin）：wss 时校验证书用的根（rustls-acme 本来就依赖它，同一个版本）
+webpki-roots = { workspace = true, optional = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+# 测试写 mock 可执行文件用 test_support::write_executable（本进程不持写句柄，避开并发 fork 导致的 ETXTBSY）
+pa-fs-sec = { workspace = true, features = ["test-support"] }
+# 成员认证的单测里造 v2.2 格式的名册条目（自己签；pa-e2e 本来就依赖它，同一个版本）
+ed25519-dalek = { workspace = true }
+# Relay / 信箱单测里当客户端（axum 本来就依赖它，同一个版本）
+tokio-tungstenite = { workspace = true, features = ["connect"] }
+# 单测里造自签证书（rustls-acme 也用它，不多下载）
+rcgen = { workspace = true, features = ["pem"] }
+
+[lints]
+workspace = true

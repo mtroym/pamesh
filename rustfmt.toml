@@ -1,0 +1,4 @@
+# 仓库里的 Rust 都按宽行写（不超过 140 列，短的表达式不拆行），这是 pa-hub 原来的写法；新 crate 照这个来。
+# 没有这个文件时 `cargo fmt` 按默认的 100 列会把 pa-hub 改掉一百多处。
+max_width = 140
+use_small_heuristics = "Max"
