@@ -139,7 +139,7 @@ pamesh ping <peer_cid>
 - **数据流切接**：
   - `{"op":"open","peer":"<cid>","service":"<name>","params":...}` → 校验策略与新鲜度后回 `{"ok":true,"peer":...,"service":...,"result":...,"link":...}`，随后整条 UDS 连接切换为原始全双工字节流；
   - `{"op":"serve","service":"<name>","class":"<可选 data|action>","manual_accept":<可选 bool>}` → 先回 `{"ok":true,"event":"listening",...}`；收到入站请求时推送含 `peer`/`fpr`/`fpr_hex`/`kind`/`person`/`params`/`roster_state` 的 `incoming` 帧，支持自动接受或 `manual_accept=true` 两阶段人工 `{"action":"accept","result":...}` / `{"action":"reject","reason":...}`，接受后切为原始全双工字节流。
-- **服务类别与新鲜度门控**：`[[service]]` 支持 `class = "data" | "action"` 与 `require_fresh_roster = true|false`（`action` 类与内置动作服务自动开启实时 `CaughtUp` 强校；v0.0.1 继续禁止 `fwd.tcp` 与保留服务 `pamesh.ping`）。
+- **服务类别与新鲜度门控**：`[[service]]` 支持 `class = "data" | "action"` 与 `require_fresh_roster = true|false`（`action` 类与内置动作服务自动开启实时 `CaughtUp` 强校；`action` 只能用于内置动作类服务，自定义服务要追平门控请用 `data` 加 `require_fresh_roster = true`；v0.0.1 继续禁止 `fwd.tcp` 与保留服务 `pamesh.ping`）。本机身份是设备时，`files.push` 的入站放行只能写 `same-person:device`，否则守护进程拒绝启动（设备不收节点推来的文件）。
 
 ---
 
@@ -274,4 +274,4 @@ The daemon listens on a `0600` Unix domain socket (`[api].socket`, defaulting to
 - **Stream handoff ops**:
   - `{"op":"open","peer":"<cid>","service":"<name>","params":...}` → checks policy & roster freshness, writes `{"ok":true,"peer":...,"service":...,"result":...,"link":...}`, then hands off the UDS socket as a raw full-duplex byte stream;
   - `{"op":"serve","service":"<name>","class":"<optional data|action>","manual_accept":<optional bool>}` → writes `{"ok":true,"event":"listening",...}`, emits `incoming` with `peer`/`fpr`/`fpr_hex`/`kind`/`person`/`params`/`roster_state`, and either auto-accepts or waits for `{"action":"accept","result":...}` / `{"action":"reject","reason":...}` when `manual_accept=true`.
-- **Service classes & freshness guard**: `[[service]]` supports `class = "data" | "action"` and `require_fresh_roster = true|false` (enforced both pre- and post-open as well as on `serve`); `fwd.tcp` and reserved `pamesh.ping` remain disallowed.
+- **Service classes & freshness guard**: `[[service]]` supports `class = "data" | "action"` and `require_fresh_roster = true|false` (enforced both pre- and post-open as well as on `serve`); `action` is only accepted for built-in action services, so custom services that need the freshness guard use `data` plus `require_fresh_roster = true`; `fwd.tcp` and reserved `pamesh.ping` remain disallowed. When the local identity is a device, inbound `files.push` may only allow `same-person:device`; anything else makes the daemon refuse to start (devices never accept files pushed by nodes).

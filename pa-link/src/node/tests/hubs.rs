@@ -298,6 +298,45 @@ async fn multi_hub_who_selects_common_and_remove_first_hub_works() {
     hb.close().await;
 }
 
+/// `rtt_ms` 都是 `None`（仓库里非测试代码都这么填）时的 Hub 顺序（`docs/specs/link-protocol.md` §4）：
+/// 共同 Hub 先按区域（`Local < Intranet < Public < Unknown`）、同区域按登记顺序；对端不在线的回退 Hub 排在所有健康
+/// 共同 Hub 后面，彼此只按登记顺序、不看区域。登记顺序故意和区域交错，按登记顺序或只按区域排都对不上。
+#[tokio::test(flavor = "current_thread")]
+async fn relay_hub_order_without_rtt_is_zone_then_registration() {
+    let roster = FakeRoster::new();
+    let ida = roster.add("a", Kind::Node);
+    let _idb = roster.add("b", Kind::Node);
+    let h = fast_hub_host(&roster, None);
+    // (hub_id, 区域, b 是否在这台上在线)
+    let layout = [
+        ("pub-1", HubZone::Public, true),
+        ("unk", HubZone::Unknown, true),
+        ("lan", HubZone::Intranet, true),
+        ("off-pub", HubZone::Public, false),
+        ("pub-2", HubZone::Public, true),
+        ("local", HubZone::Local, true),
+        ("off-local", HubZone::Local, false),
+    ];
+    let mut sigs: Vec<Arc<dyn Signaling>> = Vec::new();
+    // b 在这些 Hub 上的订阅要一直留着，`who` 才看得到它
+    let mut b_subs = Vec::new();
+    for (id, zone, b_online) in layout {
+        let hub = FakeHub::new();
+        if b_online {
+            b_subs.push(hub.client("b"));
+        }
+        sigs.push(hub.client_with_meta("a", HubMeta { hub_id: id.into(), zone, rtt_ms: None }));
+    }
+    let a = h.add_node_hubs(ida, sigs).unwrap();
+    assert!(a.hubs().iter().all(|m| m.rtt_ms.is_none()));
+
+    let peer = roster.member("b").unwrap();
+    let order: Vec<String> = a.node().select_relay_hubs(&peer).await.unwrap().into_iter().map(|(id, _)| id).collect();
+    assert_eq!(order, ["local", "lan", "pub-1", "pub-2", "unk", "off-pub", "off-local"]);
+    drop(b_subs);
+    h.close().await;
+}
+
 /// 按 Hub 退避隔离：Hub A 回来（`HubEvent::Back`）只重置 Hub A 的失败降权与相关对端退避，绝不串台重置 Hub B 的状态与对端退避。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_hub_per_hub_backoff_isolation() {
@@ -907,6 +946,19 @@ async fn higher_priority_hub_recovery_triggers_relay_failback() {
     };
     assert_eq!(cur_hub.as_deref(), Some("hub-slow"), "初始只能走 hub-slow");
     assert_eq!(hub_slow.relays_paired.load(Ordering::SeqCst), 1);
+    // 第一次选上发送路由也报 `Switched`，两端都记下了发送路由所在的 Hub（以后换 Hub 才报得出「旧 → 新」）
+    let sess_b = b.node().sessions()[0].clone();
+    let settle = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let a_seen = sess.net().send_hub.is_some();
+        let b_seen = sess_b.net().send_hub.is_some();
+        if (a_seen && b_seen) || tokio::time::Instant::now() >= settle {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(sess.net().send_hub.as_deref(), Some("hub-slow"), "主控方没记下发送路由所在的 Hub");
+    assert_eq!(sess_b.net().send_hub.as_deref(), Some("hub-slow"), "响应方没记下发送路由所在的 Hub");
 
     // 高优 hub-fast 先在 a 侧恢复，此时 b 尚未接入 hub-fast；failback 第 1 次试探只查/只拨 hub-fast，绝不重拨 hub-slow
     tokio::time::sleep(Duration::from_millis(40)).await;
@@ -929,4 +981,23 @@ async fn higher_priority_hub_recovery_triggers_relay_failback() {
 
     ha.close().await;
     hb.close().await;
+}
+
+/// 「中继会话换了 Hub」只在发送路由从一台 Hub 的 Relay 换到另一台 Hub 的 Relay 时报：旧 Hub 用记下的（换之前那条路由
+/// 可能已经从 `relay_hubs` 里清掉了），第一次选上、同一台 Hub 上重建的、中间换到过直连的都不报。
+#[test]
+fn send_moved_reports_only_relay_to_relay_hub_changes() {
+    let mut net = sess::SessNet::default();
+    for (rid, hub) in [(1, "hub-a"), (2, "hub-b"), (4, "hub-b"), (5, "hub-a"), (6, "hub-a")] {
+        net.relay_hubs.insert(rid, hub.to_owned());
+    }
+    let moved = |a: &str, b: &str| Some((a.to_owned(), b.to_owned()));
+    assert_eq!(net.send_moved(1), None, "第一次选上");
+    net.relay_hubs.remove(&1);
+    assert_eq!(net.send_moved(2), moved("hub-a", "hub-b"), "旧路由死了、登记已清掉，照样报 a → b");
+    assert_eq!(net.send_moved(4), None, "同一台 Hub 上的另一条 Relay");
+    assert_eq!(net.send_moved(5), moved("hub-b", "hub-a"));
+    assert_eq!(net.send_moved(3), None, "换到直连（不在 relay_hubs 里）");
+    assert_eq!(net.send_moved(2), None, "直连换回 Relay：中间不在任何 Hub 上，不算换 Hub");
+    assert_eq!(net.send_moved(6), moved("hub-b", "hub-a"));
 }

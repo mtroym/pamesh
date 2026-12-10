@@ -79,6 +79,11 @@ fn zone_rank(z: HubZone) -> u8 {
     }
 }
 
+/// 共同 Hub 选路和回切判高低用的优先级键：区域（`Local < Intranet < Public < Unknown`）→ `rtt_ms`（没有的排在有的后面）→ 登记顺序。
+///
+/// `rtt_ms` 是预留位：`Signaling` 实现都不量往返时延，只交出调用方给的值，仓库里非测试代码都填 `None`，所以实际就是
+/// 先按区域、再按登记顺序。只有嵌入方自己在 `HubMeta` 里填了值，同区域内才会按它排。以后要是接上对 Hub 往返时延的测量，
+/// 选路和回切的顺序都会跟着变，要连同 `docs/specs/link-protocol.md` §4 一起改。
 fn hub_sort_key(meta: &crate::traits::HubMeta, idx: usize) -> (u8, u32, usize) {
     (zone_rank(meta.zone), meta.rtt_ms.unwrap_or(u32::MAX), idx)
 }
@@ -307,10 +312,12 @@ impl Node {
     }
 
     /// 共同 Hub 选路（`docs/specs/link-protocol.md` §4）：
-    /// - 单 Hub 时直接返回该可用 Hub（零额外 `who` 开销）；
-    /// - 多 Hub 时对 `who` 缓存过期（>30s）的可用 Hub 并行查 `who`，挑出双方同时在线的共同 Hub；
-    /// - 排序：未在 10 分钟内失败的优先 > 非按 Hub 退避的优先 > 同域/低延迟（`Local < Intranet < Public < Unknown`，同域按 `rtt_ms` 升序）> 登记顺序；
-    /// - 若共同 Hub 候选表为空（如对方刚上线或 `who` 失败），退回按可用 Hub 顺序（主 Hub 在前）试一次。
+    /// - 只有一台可用 Hub 时直接返回它（零额外 `who` 开销）；
+    /// - 多台时对 `who` 缓存缺失或满 30 秒的可用 Hub 并行查 `who`，对端在线的算共同 Hub，其余算回退 Hub；
+    /// - 顺序：健康共同 Hub > 健康回退 Hub > 近期失败或退避的共同 Hub > 近期失败或退避的回退 Hub（健康 = 10 分钟内没在这台上
+    ///   连这个对端失败过、也不在这台的按 Hub 退避里），回退 Hub 不因为共同 Hub 非空就被丢掉；
+    /// - 共同 Hub 之间按 `hub_sort_key` 排（区域 → `rtt_ms` → 登记顺序；`rtt_ms` 在非测试代码里都是 `None`，实际就是先区域、
+    ///   再登记顺序），回退 Hub 之间只按登记顺序。
     pub(crate) async fn select_relay_hubs(&self, peer: &LinkPeer) -> Result<Vec<(String, Arc<dyn Signaling>)>, String> {
         let all = self.hubs_snapshot();
         if all.is_empty() {
@@ -494,7 +501,12 @@ impl Node {
         self.maybe_request_failback(hub_id, jitter, now);
     }
 
-    /// 高优 Hub 重连恢复后，为当前仍停在更低优 Relay 上的主控方活跃会话预约一次受控 Relay 回切。
+    /// 某台 Hub 回来（`HubEvent::Back`）时，给发送路由仍停在更低优 Hub 的 Relay 上的主控方活跃会话预约一次受控 Relay 回切
+    /// （高低按 `hub_sort_key` 比，一次预约最多试 `FAILBACK_MAX_TRIES` 次）。
+    ///
+    /// 回切只在这一刻预约：`HubEvent::Back` 只在这台 Hub 换上新连接、或 `caps` 从不齐变齐时才有，Hub 卡顿但连接一直没断时
+    /// 不会有，会话就一直留在低优 Relay 上，要等这条连接被判死（心跳连丢，或信令判半开后 `refresh()` 换上新连接）、重连上以后
+    /// 才回切（`docs/specs/link-protocol.md` §4 末尾的已知限制）。
     fn maybe_request_failback(self: &Arc<Self>, hub_id: &str, jitter: bool, now: Instant) {
         if !self.host.roster_allows(crate::wire::json::Mode::Resume) {
             return;

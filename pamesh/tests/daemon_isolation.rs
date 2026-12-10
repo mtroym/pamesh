@@ -16,6 +16,7 @@ use pamesh::config::PameshConfig;
 use pamesh::daemon::api::{HubStatusTracker, UdsApiServer};
 use pamesh::daemon::run_daemon;
 use pamesh::daemon::runtime::resolve_daemon_stun_servers;
+use pamesh::error::PameshError;
 use pamesh::hub_worker::{EmbeddedHubConfig, spawn_isolated_hub, validate_embedded_hub_isolation};
 use pamesh::mgmt::fs_io::{CliIo, write_file_0600_atomic};
 use pamesh::mgmt::run_args;
@@ -336,6 +337,90 @@ async fn uds_api_enforces_data_only_and_default_deny() {
 
     stop.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(5), daemon_task).await;
+    hub.stop().await.unwrap();
+}
+
+/// 策略表的单元测试是手工传入本地身份种类的；这里用 `init` 建出的真实设备身份跑 `run_daemon`，
+/// 确认启动路径把本地身份种类接进了「设备不收节点推来的 files.push」这条检查，而不是一律按节点处理。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_daemon_refuses_inbound_files_push_reachable_by_nodes() {
+    let tmp = TempDir::new().unwrap();
+    let tok_path = tmp.path().join("hub.token");
+    write_file_0600_atomic(&tok_path, format!("{TEST_TOKEN}\n").as_bytes()).unwrap();
+
+    let mut hub_opts = pa_hub::embed::Options::new(TEST_TOKEN, tmp.path().join("hub.db"), tmp.path().join("events.jsonl"));
+    hub_opts.shutdown_close = Duration::from_millis(150);
+    hub_opts.conn_exit = Duration::from_millis(150);
+    hub_opts.shutdown_linger = Duration::from_millis(150);
+    let hub = pa_hub::embed::start(hub_opts).await.unwrap();
+    let ws_url = format!("ws://{}/hub", hub.addr());
+
+    let dev_dir = tmp.path().join("device");
+    let dev_s = dev_dir.to_string_lossy().into_owned();
+    let tok_s = tok_path.to_string_lossy().into_owned();
+    run_cli(&["pamesh", "--dir", &dev_s, "--hub", &ws_url, "--token-file", &tok_s, "--json", "init", "--cid", "admin-dev"], "yes\n").await;
+
+    // 配置加载不知道本机身份种类，这两份配置都能加载；拒绝只能来自守护进程启动时的检查。
+    let mk_cfg = |tag: &str, allow: &str| {
+        let state = tmp.path().join(format!("state-{tag}"));
+        let sock = state.join("api.sock");
+        let cfg = PameshConfig::from_toml_str(&format!(
+            "[node]\nstate_dir = \"{}\"\nidentity_dir = \"{}\"\nroles = [\"member\"]\n\n[[hub]]\nid = \"home\"\ntoken_file = \"{}\"\n\n[[hub.route]]\nname = \"local\"\nurl = \"{}\"\n\n[link]\nstun = [\"none\"]\n\n[api]\nsocket = \"{}\"\n\n[[service]]\nname = \"files.push\"\ndirection = \"inbound\"\nclass = \"data\"\nallow = [\"{allow}\"]\n",
+            state.display(),
+            dev_dir.display(),
+            tok_path.display(),
+            ws_url,
+            sock.display()
+        ))
+        .unwrap();
+        (cfg, sock)
+    };
+
+    // `same-person` 会放进同人节点：设备守护进程必须在启动时报配置错误。
+    // 套接字要等成员运行时启动成功才绑定，所以只要 UDS 能应答，就说明这份配置被放行了。
+    let (bad_cfg, bad_sock) = mk_cfg("same-person", "same-person");
+    let stop = CancellationToken::new();
+    let mut bad_task = tokio::spawn(run_daemon(bad_cfg, None, stop.clone()));
+    let came_up = async {
+        loop {
+            if let Ok(mut c) = UdsClient::connect(&bad_sock).await
+                && c.request_json(&json!({ "op": "status" })).await.is_ok()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let raced = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::select! {
+            res = &mut bad_task => Some(res.unwrap()),
+            () = came_up => None,
+        }
+    })
+    .await;
+    match raced {
+        Ok(Some(Err(PameshError::Config(msg)))) => {
+            assert!(msg.contains("设备不收节点推来的 files.push"), "错误信息没说清违反了什么：{msg}");
+            assert!(msg.contains("same-person"), "错误信息没指出是哪条放行：{msg}");
+        }
+        Ok(Some(other)) => panic!("设备守护进程遇到 files.push 入站放行 same-person 应报配置错误，实际是 {other:?}"),
+        Ok(None) => {
+            stop.cancel();
+            panic!("本机是设备、files.push 入站放行 same-person，守护进程却启动并应答了 UDS");
+        }
+        Err(_) => panic!("20s 内守护进程既没有报错退出，也没有应答 UDS"),
+    }
+
+    // 正向对照：只放行同人设备推文件，设备守护进程照常挂载，files.push 能进入监听。
+    let (good_cfg, good_sock) = mk_cfg("same-person-device", "same-person:device");
+    let good_task = tokio::spawn(run_daemon(good_cfg, None, stop.clone()));
+    wait_uds_ready(&good_sock, Duration::from_secs(10)).await;
+    let (listening, sess) = UdsClient::serve_once(&good_sock, "files.push", "data").await.unwrap();
+    assert_eq!(listening["event"], "listening");
+    drop(sess);
+
+    stop.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), good_task).await;
     hub.stop().await.unwrap();
 }
 

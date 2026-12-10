@@ -171,6 +171,19 @@ fn on_link_event(node: &Arc<Node>, s: &Arc<Sess>, d: Option<&Arc<Direct>>, e: Li
         }
         LinkEvent::Switched { from, to, cause } => {
             tracing::debug!(sess = %s.id.short(), peer = %s.peer.cid, ?from, to, ?cause, "link: send route switched");
+            // 换发送路由有切换间隔和预算，不在每包路径上；换 Hub 的才记 info，宿主不开 debug 也看得到会话改走了哪台 Hub
+            let moved = s.net().send_moved(to);
+            if let Some((from_hub, to_hub)) = moved {
+                tracing::info!(
+                    local = %node.cid,
+                    peer = %s.peer.cid,
+                    sess = %s.id.short(),
+                    from_hub = %from_hub,
+                    to_hub = %to_hub,
+                    ?cause,
+                    "link: relay session moved to another hub"
+                );
+            }
         }
         LinkEvent::Suspect { .. } | LinkEvent::WantRelay => {}
     }

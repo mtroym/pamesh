@@ -176,7 +176,8 @@ pub struct ServiceConfig {
     pub direction: ServiceDirection,
     #[serde(default)]
     pub allow: Vec<String>,
-    /// 服务类别：`"data"`（默认）或 `"action"`。
+    /// 服务类别：`"data"`（默认）或 `"action"`。`"action"` 只能用于内置动作类服务（`ServiceId::is_action`）：
+    /// 网关只按内置服务名执行动作类约束，自定义名写 `"action"` 加载即拒。
     #[serde(default = "default_service_class")]
     pub class: String,
     /// 通用名册新鲜度开关：为 `true` 时，仅在 `RosterState::CaughtUp` 放行打开与持续保活；
@@ -536,6 +537,10 @@ fn validate_service_config(svc: &ServiceConfig) -> Result<(), PameshError> {
     }
     if sid.is_action() && class != "action" {
         return Err(PameshError::Config(format!("[[service]] {:?} 为内置动作类服务，必须显式设置 class = \"action\"", svc.name)));
+    }
+    // 和 UDS `serve` 同一条规矩：网关只按内置服务名执行动作类约束，自定义名标成 action 挡不住节点。
+    if !sid.is_action() && class == "action" {
+        return Err(PameshError::Config(format!("[[service]] {}", crate::daemon::policy::custom_action_class_msg(sid.as_str()))));
     }
     if svc.allow.len() > MAX_POLICY_ALLOW_ENTRIES {
         return Err(PameshError::Config(format!("[[service]] {:?} 的 allow 条目不能超过 {MAX_POLICY_ALLOW_ENTRIES} 条", svc.name)));

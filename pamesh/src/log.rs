@@ -15,8 +15,8 @@ use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata, Subscriber};
 
 const OTHERS_MAX: Level = Level::WARN;
-const OUR_PREFIXES: [&str; 10] =
-    ["pamesh", "pa_gate", "pa_link", "pa_client", "pa_e2e", "pa_hub", "pa_netenv", "pa_fs_sec", "pa_updater", "pa_proto"];
+const OUR_PREFIXES: [&str; 11] =
+    ["pamesh", "pamesh_runtime", "pa_gate", "pa_link", "pa_client", "pa_e2e", "pa_hub", "pa_netenv", "pa_fs_sec", "pa_updater", "pa_proto"];
 
 /// 解析后的日志过滤配置。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,6 +216,26 @@ mod tests {
         assert_eq!(spec.effective_level("quinn_proto::conn"), Some(Level::INFO));
         assert_eq!(spec.effective_level("rustls::client"), Some(Level::WARN));
         assert_eq!(LogSpec::parse("off").unwrap().effective_level("pamesh"), None);
+    }
+
+    /// 守护进程链接的工作区库都按选定级别输出：漏登记的会被当成第三方封顶在 WARN，它打的 info 日志整片看不到。
+    /// 直接依赖从本 crate 的清单里读（以后新加的库也盖得住），`pa_link` 经 `pa-gate` 间接链接，单独列上。
+    #[test]
+    fn every_linked_workspace_crate_follows_selected_level() {
+        let manifest = include_str!("../Cargo.toml");
+        let deps = manifest.split("\n[dependencies]\n").nth(1).and_then(|s| s.split("\n[").next()).unwrap();
+        let mut ours: Vec<String> = deps
+            .lines()
+            .filter_map(|l| l.split_once(" = ").map(|(name, _)| name.trim()))
+            .filter(|name| name.starts_with("pa-") || name.starts_with("pamesh-"))
+            .map(|name| name.replace('-', "_"))
+            .collect();
+        assert!(ours.iter().any(|n| n == "pamesh_runtime"), "清单解析没读到 pamesh-runtime：{ours:?}");
+        ours.extend(["pamesh".to_owned(), "pa_link".to_owned()]);
+        let spec = LogSpec::parse("info").unwrap();
+        for name in &ours {
+            assert_eq!(spec.effective_level(&format!("{name}::hub_link")), Some(Level::INFO), "{name} 的 info 日志被过滤掉了");
+        }
     }
 
     #[test]

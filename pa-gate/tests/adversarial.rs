@@ -21,10 +21,10 @@ use std::time::Duration;
 
 use pa_gate::{
     CORE_SERVICES, DerivedError, DerivedScope, Gate, GateClock, GateConfig, GateError, GateHandler, GateIdentity, GateOptions, GatePeer,
-    GateRequest, IdemConfig, IdemDecision, IdemTable, IdemToken, ParamsParseError, PeerPerson, PeerSelector, PersonDirectory, PersonId,
-    PersonResolver, PolicyCtx, PolicyDir, PolicyError, PolicyRule, PolicyTable, SVC_APPROVE, SVC_FILES_PUSH, SVC_TASK_DISPATCH,
-    SVC_TERM_ATTACH, SVC_TERM_INPUT, ServiceId, TcpForwardAllowlist, TicketGrant, TicketQuery, TicketVerifier, canonicalize_addr,
-    forbidden_tcp_target_reason, parse_open_params,
+    GateRequest, IdemConfig, IdemDecision, IdemTable, IdemToken, OpenParamsMeta, ParamsParseError, PeerPerson, PeerSelector,
+    PersonDirectory, PersonId, PersonResolver, PolicyCtx, PolicyDir, PolicyError, PolicyRule, PolicyTable, SVC_APPROVE, SVC_FILES_PUSH,
+    SVC_TASK_DISPATCH, SVC_TERM_ATTACH, SVC_TERM_INPUT, ServiceId, TcpForwardAllowlist, TicketGrant, TicketQuery, TicketVerifier,
+    canonicalize_addr, forbidden_tcp_target_reason, parse_open_params,
 };
 use pa_proto::id::{Fpr, Kind, NetGenesis, RosterState};
 
@@ -501,6 +501,70 @@ async fn idempotency_table_isolation_clock_skew_quota_and_parser() {
     assert_eq!(parse_open_params(deep.as_bytes()), Err(ParamsParseError::TooDeep));
     let too_big = vec![b' '; 8193];
     assert_eq!(parse_open_params(&too_big), Err(ParamsParseError::TooLong));
+}
+
+/// OPEN 参数解析各层的检查范围（`docs/specs/gate-policy.md` §6）：网关只为自己读的 `idem`、`ticket` 消除歧义，
+/// 这两个键和 `idem` 对象内部从严；其余顶层键属于应用，只查语法，不拒未知键、也不查重复。
+#[test]
+fn open_params_strict_on_gate_keys_and_passes_app_keys_through() {
+    use ParamsParseError::{InvalidJson, MalformedIdem, MalformedTicket, TooDeep};
+    let (id, h) = ("aa".repeat(16), "bb".repeat(32));
+    let want = IdemToken { at: 7, id: [0xaa; 16], h: [0xbb; 32] };
+    let none = OpenParamsMeta::default();
+
+    // `ticket` 重复即拒，转义写法的键名解码后也算同一个键
+    assert_eq!(parse_open_params(br#"{"ticket":"t1","ticket":"t2"}"#), Err(MalformedTicket));
+    assert_eq!(parse_open_params(br#"{"ticket":null,"ticket":"t2"}"#), Err(MalformedTicket));
+    assert_eq!(parse_open_params(br#"{"\u0074icket":"t1","ticket":"t2"}"#), Err(MalformedTicket));
+    // `ticket` 只能是非空字符串（≤ 4096 字节）或 `null`
+    assert_eq!(parse_open_params(br#"{"ticket":""}"#), Err(MalformedTicket));
+    assert_eq!(parse_open_params(br#"{"ticket":1}"#), Err(MalformedTicket));
+    assert_eq!(parse_open_params(br#"{"ticket":null}"#), Ok(none.clone()));
+    let at_max = format!(r#"{{"ticket":"{}"}}"#, "t".repeat(4096));
+    assert_eq!(parse_open_params(at_max.as_bytes()).unwrap().ticket.map(|t| t.len()), Some(4096));
+    let over = format!(r#"{{"ticket":"{}"}}"#, "t".repeat(4097));
+    assert_eq!(parse_open_params(over.as_bytes()), Err(MalformedTicket));
+
+    // `idem` 对象内：重复、缺少都拒；`at` 不带符号、小数、指数、前导零，也不能超出 u64
+    let dup_at = format!(r#"{{"idem":{{"at":1,"at":2,"id":"{id}","h":"{h}"}}}}"#);
+    assert_eq!(parse_open_params(dup_at.as_bytes()), Err(MalformedIdem));
+    let dup_h = format!(r#"{{"idem":{{"at":1,"id":"{id}","h":"{h}","h":"{h}"}}}}"#);
+    assert_eq!(parse_open_params(dup_h.as_bytes()), Err(MalformedIdem));
+    let missing_h = format!(r#"{{"idem":{{"at":1,"id":"{id}"}}}}"#);
+    assert_eq!(parse_open_params(missing_h.as_bytes()), Err(MalformedIdem));
+    for bad_at in ["-1", "1.0", "1e3", "01", "18446744073709551616", "\"1\""] {
+        let s = format!(r#"{{"idem":{{"at":{bad_at},"id":"{id}","h":"{h}"}}}}"#);
+        assert_eq!(parse_open_params(s.as_bytes()), Err(MalformedIdem), "at = {bad_at}");
+    }
+
+    // 其余顶层键：未知键放行，重复也放行，值里嵌套对象的重复键同样不管；网关读到的 `idem`、`ticket` 不受影响
+    let app = format!(r#"{{"cmd":"a","cmd":"b","opts":{{"k":1,"k":2}},"idem":{{"at":7,"id":"{id}","h":"{h}"}},"ticket":"tk"}}"#);
+    let meta = parse_open_params(app.as_bytes()).unwrap();
+    assert_eq!(meta.idem, Some(want));
+    assert_eq!(meta.ticket.as_deref(), Some(b"tk".as_slice()));
+    // 只认顶层：值里嵌套的 `idem`、`ticket` 不当回事
+    assert_eq!(parse_open_params(br#"{"x":{"idem":"junk","ticket":""}}"#), Ok(none.clone()));
+    // 应用键的值也要语法合法
+    assert_eq!(parse_open_params(br#"{"cmd":tru}"#), Err(InvalidJson));
+
+    // 空参数和顶层不是对象的都不算错，当作没有 `idem`、`ticket`
+    let not_object: [&[u8]; 6] = [b"", b"[]", b"1", b"null", br#""idem""#, br#"[{"idem":{"at":1}}]"#];
+    for s in not_object {
+        assert_eq!(parse_open_params(s), Ok(none.clone()), "{}", String::from_utf8_lossy(s));
+    }
+    // 尾随垃圾、非 UTF-8 都拒
+    assert_eq!(parse_open_params(b"{} x"), Err(InvalidJson));
+    assert_eq!(parse_open_params(b"{}{}"), Err(InvalidJson));
+    assert_eq!(parse_open_params(b"{\"a\":\"\xff\"}"), Err(InvalidJson));
+
+    // 深度边界：顶层值算第 0 层，每进一层对象或数组加 1；第 32 层上的值还收，第 33 层上的任何值都拒
+    let nest = |n: usize, inner: &str| format!("{}{inner}{}", "[".repeat(n), "]".repeat(n));
+    assert_eq!(parse_open_params(nest(33, "").as_bytes()), Ok(none.clone()));
+    assert_eq!(parse_open_params(nest(34, "").as_bytes()), Err(TooDeep));
+    assert_eq!(parse_open_params(nest(32, "1").as_bytes()), Ok(none.clone()));
+    assert_eq!(parse_open_params(nest(33, "1").as_bytes()), Err(TooDeep));
+    assert_eq!(parse_open_params(format!(r#"{{"x":{}}}"#, nest(32, "")).as_bytes()), Ok(none));
+    assert_eq!(parse_open_params(format!(r#"{{"x":{}}}"#, nest(33, "")).as_bytes()), Err(TooDeep));
 }
 
 /// 7. `DerivedScope` 单调收敛与 `TcpForwardAllowlist` 硬禁地址对抗测试。

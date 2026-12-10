@@ -419,8 +419,10 @@ const MAX_JSON_DEPTH: usize = 32;
 /// - 空字节切片合法，返回空元数据；
 /// - 非空时必须为 ≤ 8192 字节的合法 UTF-8 RFC 8259 JSON 值；
 /// - 顶层若非对象（如 `[]` / `1` / `null`），返回空元数据；
-/// - 顶层对象出现 `"idem"` 时必须为 `{"at": u64, "id": "<32 lower hex>", "h": "<64 lower hex>"}`，禁止重复键或未知字段；
-/// - 顶层对象出现 `"ticket"` 时必须为非空字符串（≤ 4096 字节）或 `null`。
+/// - 顶层对象出现 `"idem"` 时必须为 `{"at": u64, "id": "<32 lower hex>", "h": "<64 lower hex>"}`，这个对象里禁止重复键或未知字段；
+/// - 顶层对象出现 `"ticket"` 时必须为非空字符串（≤ 4096 字节）或 `null`；
+/// - 顶层的 `idem`、`ticket` 各自只能出现一次；其余顶层键属于应用自己的参数，只做语法检查后跳过，不拒未知键、也不查重复
+///   （网关只为自己要读的键消除歧义，见 `docs/specs/gate-policy.md` §6）。
 pub fn parse_open_params(params: &[u8]) -> Result<OpenParamsMeta, ParamsParseError> {
     if params.is_empty() {
         return Ok(OpenParamsMeta::default());

@@ -174,7 +174,9 @@ pub struct HubMeta {
     /// Hub 的 `hub_id`（和 `pa/hub-auth/v2` 里绑定的同一个）；没配是空串。同一个 `LinkNode` 上的 Hub 按它区分。
     pub hub_id: String,
     pub zone: HubZone,
-    /// 最近一次量到的往返时延（毫秒）；没量过是 `None`。
+    /// 到这台 Hub 的往返时延（毫秒），预留字段：`pa-link` 自己不量，`Signaling` 实现只交出调用方给的值，仓库里非测试
+    /// 代码都填 `None`。调用方填了值，多 Hub 选路和回切比高低时同区域内会按它升序排（`None` 排在有值的后面）；都是
+    /// `None` 时就是先按区域、再按登记顺序（`docs/specs/link-protocol.md` §4）。
     pub rtt_ms: Option<u32>,
 }
 

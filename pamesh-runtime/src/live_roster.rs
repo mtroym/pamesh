@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 
 use crate::events::{DaemonEvent, DaemonEventBus};
 use crate::hub_link::HubConnection;
+use crate::sanitize_display;
 
 /// 热追平泵推进 `poll_timers()` 的周期。
 pub const POLL_EVERY: Duration = Duration::from_millis(250);
@@ -186,29 +187,77 @@ fn sync_opt_persons(live: &LiveRoster, persons: Option<&PersonDirectory>) {
     }
 }
 
-fn emit_state_if_changed(
-    live: &LiveRoster,
-    event_bus: Option<&DaemonEventBus>,
-    last_state: &mut RosterState,
-    last_mounted: &mut bool,
-    last_frozen: &mut Option<String>,
-    last_head_n: &mut Option<u32>,
-) {
-    let Some(bus) = event_bus else { return };
-    let state = live.effective_state();
-    let mounted = live.is_mounted();
-    let frozen = live.shared.frozen();
-    let head_n = live.shared.head().map(|h| h.n);
-    if head_n != *last_head_n && head_n.is_some() {
-        *last_head_n = head_n;
-        bus.emit(DaemonEvent::RosterApplied { head_n, roster_state: format!("{state:?}") });
+/// 热追平泵看到的一网状态（有效名册状态、挂载、冻结原因、名册头序号）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RosterView {
+    pub(crate) state: RosterState,
+    pub(crate) mounted: bool,
+    pub(crate) frozen: Option<String>,
+    pub(crate) head_n: Option<u32>,
+}
+
+impl RosterView {
+    fn of(live: &LiveRoster) -> Self {
+        Self {
+            state: live.effective_state(),
+            mounted: live.is_mounted(),
+            frozen: live.shared.frozen(),
+            head_n: live.shared.head().map(|h| h.n),
+        }
     }
-    if state != *last_state || mounted != *last_mounted || frozen != *last_frozen {
-        *last_state = state;
-        *last_mounted = mounted;
-        *last_frozen = frozen.clone();
-        bus.emit(DaemonEvent::StateChanged { roster_state: format!("{state:?}"), mounted, head_n, frozen });
+}
+
+/// 拿这次看到的 `now` 和上次的 `last` 比：头序号推进发 `RosterApplied`；名册状态、挂载、冻结任一变了发 `StateChanged`，
+/// 同时记一条 info（泵每个条目、每次轮询都会调，没变化的什么都不做）。没有事件总线时照样记日志。
+pub(crate) fn note_roster_change(last: &mut RosterView, now: RosterView, net: &str, bus: Option<&DaemonEventBus>) {
+    if now.head_n != last.head_n && now.head_n.is_some() {
+        last.head_n = now.head_n;
+        if let Some(bus) = bus {
+            bus.emit(DaemonEvent::RosterApplied { head_n: now.head_n, roster_state: format!("{:?}", now.state) });
+        }
     }
+    if now.state != last.state || now.mounted != last.mounted || now.frozen != last.frozen {
+        let from = last.state;
+        last.state = now.state;
+        last.mounted = now.mounted;
+        last.frozen = now.frozen.clone();
+        let frozen = now.frozen.as_deref().map(sanitize_display);
+        tracing::info!(
+            net = %net,
+            from = ?from,
+            to = ?now.state,
+            mounted = now.mounted,
+            head_n = now.head_n,
+            frozen = frozen.as_deref(),
+            "roster state changed"
+        );
+        if let Some(bus) = bus {
+            bus.emit(DaemonEvent::StateChanged {
+                roster_state: format!("{:?}", now.state),
+                mounted: now.mounted,
+                head_n: now.head_n,
+                frozen: now.frozen,
+            });
+        }
+    }
+}
+
+/// 热追平泵起来时记一次当时的状态：守护进程先做首屏同步再起泵，起泵前那段的追平不会在泵里算成一次切换，
+/// 不记这一条的话，一切正常时日志里就看不到名册状态。
+pub(crate) fn log_roster_baseline(net: &str, v: &RosterView) {
+    let frozen = v.frozen.as_deref().map(sanitize_display);
+    tracing::info!(
+        net = %net,
+        state = ?v.state,
+        mounted = v.mounted,
+        head_n = v.head_n,
+        frozen = frozen.as_deref(),
+        "roster pump started"
+    );
+}
+
+fn emit_state_if_changed(live: &LiveRoster, net: &str, event_bus: Option<&DaemonEventBus>, last: &mut RosterView) {
+    note_roster_change(last, RosterView::of(live), net, event_bus);
 }
 
 fn fail_pump(live: &LiveRoster, deferred: &mut Option<DeferredMountFn>) {
@@ -244,10 +293,9 @@ pub fn spawn_pump(
         };
         sync_opt_persons(&live, persons.as_deref());
         maybe_trigger_deferred(&live, &mut deferred);
-        let mut last_state = live.effective_state();
-        let mut last_mounted = live.is_mounted();
-        let mut last_frozen = live.shared.frozen();
-        let mut last_head_n = live.shared.head().map(|h| h.n);
+        let net = live.shared.genesis().net_id();
+        let mut last = RosterView::of(&live);
+        log_roster_baseline(&net, &last);
 
         let mut poll = tokio::time::interval(POLL_EVERY);
         poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -258,18 +306,18 @@ pub fn spawn_pump(
                         let Some(ack) = apply_and_beat(&live, &member, &guard, &delivery.msg) else {
                             delivery.retry();
                             fail_pump(&live, &mut deferred);
-                            emit_state_if_changed(&live, event_bus.as_ref(), &mut last_state, &mut last_mounted, &mut last_frozen, &mut last_head_n);
+                            emit_state_if_changed(&live, &net, event_bus.as_ref(), &mut last);
                             tracing::error!(net = %live.shared.genesis().net_id(), "roster poisoned; pump exiting");
                             break;
                         };
                         if ack { delivery.ack() } else { delivery.retry() }
                         sync_opt_persons(&live, persons.as_deref());
                         maybe_trigger_deferred(&live, &mut deferred);
-                        emit_state_if_changed(&live, event_bus.as_ref(), &mut last_state, &mut last_mounted, &mut last_frozen, &mut last_head_n);
+                        emit_state_if_changed(&live, &net, event_bus.as_ref(), &mut last);
                     }
                     None => {
                         fail_pump(&live, &mut deferred);
-                        emit_state_if_changed(&live, event_bus.as_ref(), &mut last_state, &mut last_mounted, &mut last_frozen, &mut last_head_n);
+                        emit_state_if_changed(&live, &net, event_bus.as_ref(), &mut last);
                         tracing::warn!(net = %live.shared.genesis().net_id(), "roster inbox closed; net fails closed");
                         break;
                     }
@@ -277,18 +325,18 @@ pub fn spawn_pump(
                 _ = poll.tick() => {
                     if member.poll_timers().is_err() {
                         fail_pump(&live, &mut deferred);
-                        emit_state_if_changed(&live, event_bus.as_ref(), &mut last_state, &mut last_mounted, &mut last_frozen, &mut last_head_n);
+                        emit_state_if_changed(&live, &net, event_bus.as_ref(), &mut last);
                         tracing::error!(net = %live.shared.genesis().net_id(), "roster poll_timers poisoned; pump exiting");
                         break;
                     }
                     sync_opt_persons(&live, persons.as_deref());
                     maybe_trigger_deferred(&live, &mut deferred);
-                    emit_state_if_changed(&live, event_bus.as_ref(), &mut last_state, &mut last_mounted, &mut last_frozen, &mut last_head_n);
+                    emit_state_if_changed(&live, &net, event_bus.as_ref(), &mut last);
                 }
             }
             if guard.beat().is_err() {
                 fail_pump(&live, &mut deferred);
-                emit_state_if_changed(&live, event_bus.as_ref(), &mut last_state, &mut last_mounted, &mut last_frozen, &mut last_head_n);
+                emit_state_if_changed(&live, &net, event_bus.as_ref(), &mut last);
                 tracing::error!(net = %live.shared.genesis().net_id(), "roster feeder beat failed; pump exiting");
                 break;
             }

@@ -15,9 +15,10 @@ use pa_proto::id::{Kind, NetGenesis, RosterState};
 use tokio::sync::mpsc;
 
 use super::{
-    GuardTx, HubConnection, HubLinkConfig, HubLinkError, HubStatusSnapshot, OnlinePeerView, PUMP_BEAT_EVERY, PumpIn, RosterFeed,
-    RosterHooks, apply_who, attach_roster, feed_rosters, handle_hub_lost, run_event_pump, update_status,
+    GuardTx, HubConnection, HubLinkConfig, HubLinkError, HubStatusSnapshot, HubUpDown, OnlinePeerView, PUMP_BEAT_EVERY, PumpIn, RosterFeed,
+    RosterHooks, apply_who, attach_roster, feed_rosters, handle_hub_lost, pump_step, run_event_pump, update_status,
 };
+use crate::log_capture::capture_info;
 
 /// 喂了 2 条名册条目的共享名册（还没 welcome）。停摆阈值调到 1 小时，只测凭据与事件顺序。
 fn roster() -> Arc<SharedRoster> {
@@ -152,8 +153,15 @@ fn spawn_pump_with(
     let (etx, erx) = mpsc::channel(16);
     let (gtx, grx) = mpsc::unbounded_channel();
     let hooks: RosterHooks = Arc::new(Mutex::new(RosterFeed::default()));
-    let pin =
-        PumpIn { events: erx, guards: grx, hooks: hooks.clone(), status, heads: Arc::new(Mutex::new(BTreeMap::new())), on_change: None };
+    let pin = PumpIn {
+        events: erx,
+        guards: grx,
+        hooks: hooks.clone(),
+        status,
+        heads: Arc::new(Mutex::new(BTreeMap::new())),
+        zone: pa_gate::GateHubZone::Local,
+        on_change: None,
+    };
     (etx, hooks, gtx, tokio::spawn(run_event_pump(pin, beat_every)))
 }
 
@@ -313,4 +321,64 @@ async fn hub_lost_triggers_cursor_ahead() {
     handle_hub_lost(&hooks);
     assert_ne!(shared2.roster_state(), RosterState::CaughtUp);
     drop(etx);
+}
+
+fn down_with(session: u64, cause: Cause, close_code: Option<u16>) -> ClientEvent {
+    let ClientEvent::Conn(ConnEvent::Down { mut segment, .. }) = cd(session) else { unreachable!() };
+    segment.cause = cause;
+    segment.close_code = close_code;
+    segment.err = Some("err-marker wss://secret.example.com/hub?t=tok-marker".into());
+    segment.close_reason = Some("close-reason-marker".into());
+    ClientEvent::Conn(ConnEvent::Down { session, segment })
+}
+
+/// Hub 上线 / 掉线只在翻转时各记一条 info：同一台 Hub 内的换会话、旧会话补发的 `Down`、每轮重试的 `AllFailed` 都不记；
+/// 从没连上过的 Hub 第一次连不上记一次。日志里不出现 URL、对面发来的错误原文和关闭原因。
+#[test]
+fn hub_up_down_logged_once_per_flip_without_urls() {
+    let all_failed = || ClientEvent::Conn(ConnEvent::AllFailed);
+    let run = |evs: Vec<ClientEvent>| {
+        let hooks: RosterHooks = Arc::new(Mutex::new(RosterFeed::default()));
+        let heads = Mutex::new(BTreeMap::new());
+        let mut st = snapshot();
+        st.endpoints = vec!["wss://endpoint-marker.example.com/hub".into()];
+        let status = Mutex::new(st);
+        let mut updown = HubUpDown::default();
+        capture_info(|| {
+            for ev in evs {
+                pump_step(ev, &hooks, &status, &heads, pa_gate::GateHubZone::Local, &mut updown).unwrap();
+            }
+        })
+    };
+
+    let lines = run(vec![
+        cw(1),
+        cu(1),
+        cw(2),
+        cu(2),
+        cd(1),
+        down_with(2, Cause::HbTimeout, Some(4001)),
+        all_failed(),
+        all_failed(),
+        cw(3),
+        cu(3),
+        cu(3),
+    ]);
+    assert_eq!(
+        lines,
+        [
+            "INFO hub up hub=h zone=local path=p1 reason=Drop",
+            "INFO hub down hub=h zone=local reason=HbTimeout close_code=4001",
+            "INFO hub up hub=h zone=local path=p3 reason=Drop",
+        ]
+    );
+
+    let never_up = run(vec![cw(1), all_failed(), all_failed(), down_with(1, Cause::NotReady, None), all_failed()]);
+    assert_eq!(never_up, ["INFO hub down hub=h zone=local reason=all_failed"], "从没连上过：第一次连不上记一次，之后不再记");
+
+    for line in lines.iter().chain(&never_up) {
+        for marker in ["://", "marker", "tok"] {
+            assert!(!line.contains(marker), "日志带出了 {marker:?}：{line}");
+        }
+    }
 }

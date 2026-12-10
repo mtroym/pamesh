@@ -40,14 +40,16 @@
 ## 3. 服务策略与名册新鲜度（`class` 与 `require_fresh_roster`）
 
 1. **服务类别声明（`[[service]].class`）**：
-   - 支持 `"data"`（默认）与 `"action"`。内置动作类服务若显式配置则必须为 `class = "action"`。
+   - 支持 `"data"`（默认）与 `"action"`，`"action"` 仅限内置动作类服务（见第 3 条）。内置动作类服务若显式配置则必须为 `class = "action"`。
    - v0.0.1 继续保留拒绝配置或接入 `fwd.tcp` 与内置保留服务 `pamesh.ping`。
 2. **通用新鲜度门控（`[[service]].require_fresh_roster`）**：
-   - 允许任何自定义 `"data"` 服务通过 `require_fresh_roster = true` 显式启用严格新鲜度语义；`class = "action"` 与内置动作类服务自动视为 `require_fresh_roster = true`。
+   - 允许任何自定义 `"data"` 服务通过 `require_fresh_roster = true` 显式启用严格新鲜度语义；内置动作类服务自动视为 `require_fresh_roster = true`。
    - 启用该约束的服务：
      - `open` 前与 `open` 后均强校验当前有效名册状态为 `CaughtUp`，否则立即重置通道并返回 `"roster_stale"` 或 `"home_unreachable"`；
      - `serve` 队列派发及两阶段 `accept` 前若状态不为 `CaughtUp`，立即向对端返回 `reject("stale")`，绝不在落后、失联或冻结期间放行写操作。
    - 同时保留与嵌入式宿主一致的 `Note::HubLost` 防线：Hub 报告历史消息丢失时立即触发 `on_cursor_ahead`，同步把有效名册状态压出 `CaughtUp`。
+3. **自定义服务不能声明动作类**：
+   - `"action"` 只能用于内置动作类服务（以 `pa_proto::service` 登记的动作类为准，如 `term.input`、`approve`、`screen.input`）；自定义服务名声明 `"action"` 时，配置加载拒绝（`config_error`），UDS `serve` 显式传入也拒绝（`invalid_arg`）。理由：`pa-gate` 只按内置服务名执行动作类约束（只收 `Kind::Device` 对端、出站只许 `Kind::Device` 发起，`docs/specs/gate-policy.md` §2 第 3 条），自定义名标成动作类在网关里不生效，节点照样能打开。自定义服务需要名册追平门控时用 `class = "data"` 加 `require_fresh_roster = true`，只让设备打开时把 `allow` 设为 `same-person:device`。
 
 ---
 

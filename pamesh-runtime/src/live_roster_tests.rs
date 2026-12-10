@@ -16,7 +16,9 @@ use pa_e2e::{
 };
 use pa_proto::id::{Kind, NetGenesis, RosterState};
 
-use super::{LiveRoster, apply_and_beat, spawn_pump};
+use super::{LiveRoster, RosterView, apply_and_beat, log_roster_baseline, note_roster_change, spawn_pump};
+use crate::events::{DaemonEvent, DaemonEventBus};
+use crate::log_capture::capture_info;
 
 /// 直接喂到 `CaughtUp` 的共享名册和 node 的会话（不连 Hub）。
 fn caught_up() -> (Arc<SharedRoster>, Arc<MemberSession>) {
@@ -136,4 +138,51 @@ async fn pump_stop_is_home_unreachable_at_once() {
     h2.abort();
     assert!(h2.await.unwrap_err().is_cancelled());
     assert_eq!(shared.roster_state(), RosterState::HomeUnreachable, "泵被 abort 也要当场让 Link 看到");
+}
+
+fn view(state: RosterState, mounted: bool, frozen: Option<&str>, head_n: Option<u32>) -> RosterView {
+    RosterView { state, mounted, frozen: frozen.map(str::to_owned), head_n }
+}
+
+/// 名册状态、挂载、冻结任一变了记一条 info（没有事件总线也记），没变的不记；起泵时记一次当时的状态。
+/// 广播的事件和原来一样：头序号推进发 `RosterApplied`，状态变化发 `StateChanged`。冻结原因里的控制字符不进日志。
+#[test]
+fn roster_state_change_logged_once_and_events_unchanged() {
+    use RosterState::{CaughtUp, Frozen, HomeUnreachable};
+    let bus = DaemonEventBus::new();
+    let mut rx = bus.subscribe();
+    let mut last = view(CaughtUp, false, None, Some(2));
+    let lines = capture_info(|| {
+        log_roster_baseline("n1", &last);
+        note_roster_change(&mut last, view(CaughtUp, false, None, Some(2)), "n1", Some(&bus));
+        note_roster_change(&mut last, view(HomeUnreachable, false, None, Some(2)), "n1", None);
+        note_roster_change(&mut last, view(HomeUnreachable, false, None, Some(2)), "n1", Some(&bus));
+        note_roster_change(&mut last, view(CaughtUp, true, None, Some(3)), "n1", Some(&bus));
+        note_roster_change(&mut last, view(CaughtUp, true, None, Some(3)), "n1", Some(&bus));
+        note_roster_change(&mut last, view(Frozen, true, Some("fork\n\u{202e}evidence"), Some(3)), "n1", Some(&bus));
+    });
+    assert_eq!(
+        lines,
+        [
+            "INFO roster pump started net=n1 state=CaughtUp mounted=false head_n=2",
+            "INFO roster state changed net=n1 from=CaughtUp to=HomeUnreachable mounted=false head_n=2",
+            "INFO roster state changed net=n1 from=HomeUnreachable to=CaughtUp mounted=true head_n=3",
+            "INFO roster state changed net=n1 from=CaughtUp to=Frozen mounted=true head_n=3 frozen=forkevidence",
+        ]
+    );
+    let events: Vec<DaemonEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    let state = |s: &str, frozen: Option<&str>| DaemonEvent::StateChanged {
+        roster_state: s.into(),
+        mounted: true,
+        head_n: Some(3),
+        frozen: frozen.map(str::to_owned),
+    };
+    assert_eq!(
+        events,
+        [
+            DaemonEvent::RosterApplied { head_n: Some(3), roster_state: "CaughtUp".into() },
+            state("CaughtUp", None),
+            state("Frozen", Some("fork\n\u{202e}evidence")),
+        ]
+    );
 }

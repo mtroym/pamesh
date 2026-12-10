@@ -167,6 +167,9 @@ impl MemberRuntime {
         let local_cid = member.identity().cid().to_owned();
         let local_fpr = member.identity().fpr();
         let local_kind = parse_runtime_kind(meta.as_ref(), &shared, &local_fpr)?;
+        // 服务策略只依赖本地身份和配置，在连 Hub 之前构造：违反安全公理的配置在任何网络动作之前就报错退出。
+        let service_policies = build_service_policies(&cfg.service)?;
+        let policy = build_policy_table(net, local_fpr, local_kind, &cfg.service)?;
 
         let endpoints = collect_hub_endpoints(cfg, meta.as_ref())?;
         if endpoints.is_empty() {
@@ -243,8 +246,6 @@ impl MemberRuntime {
             gate_opts = gate_opts.with_excluded_ifaces(cfg.link.excluded_ifaces.clone());
         }
 
-        let service_policies = build_service_policies(&cfg.service)?;
-        let policy = build_policy_table(net, local_fpr, &cfg.service)?;
         let gate = Gate::from_shared_roster(shared.clone(), policy, gate_cfg, gate_opts)?;
 
         let rt = Arc::new(Self {

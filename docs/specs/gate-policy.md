@@ -42,7 +42,7 @@
    - 网页网关（替浏览器代办的上层应用）须以已配对 `Kind::Device` 身份运行在独立 OS 用户下；浏览器本身不持名册私钥（这一档一律不做）；网关默认只读，要开写操作和动作须在目标机上带外确认。
 3. **代码编死的硬不变量（配置不可覆盖）**：
    - **默认拒绝**：无匹配入站策略行禁止 `GateNode::serve` 注册；无匹配出站策略行禁止 `Gate::open`；入站与出站严格分离，出站行绝不授权入站，反之亦然。
-   - **动作仅限 `Kind::Device`**：动作类服务（`term.input`、`approve`、`screen.input`）入站仅接受 `Kind::Device` 对端，出站仅允许 `Kind::Device` 本地身份发起。
+   - **动作仅限 `Kind::Device`**：动作类服务（按服务目录的 `is_action` 属性划分，目前是 `term.input`、`screen.input`、`approve`、`agent.launch`、`agent.close`，口径见 §5.1 末尾）入站仅接受 `Kind::Device` 对端，出站仅允许 `Kind::Device` 本地身份发起。
    - **`fwd.tcp` 禁反向与节点承载约束**：`fwd.tcp` 编死仅允许 `Device → Node`（配置期与判定期双拒 `Node → Device`、`Node → Node`、`Device → Device`）；核心仅节点承载服务（`term.*`、`approve`、`screen.*`、`task.dispatch`、`fwd.tcp`）编死入站本端为 `Kind::Node`、出站对端为 `Kind::Node`（杜绝跨人向 `Kind::Device` 派活的权限倒挂）。
    - **默认同人、跨人默认全拒**：跨人仅允许对可票服务配 `CrossPerson::Ticket` 且须经 `TicketVerifier` 验票通过；跨人不可票清单（`term.attach`、`term.input`、`approve`、`files.push`、`screen.*`、`fwd.tcp`）在配置期和判定期双重硬拒。
    - **服务名精确匹配**：`ServiceId` 限定 1–64 字节 `[a-z0-9._-]`，绝不支持前缀或通配符匹配。
@@ -85,6 +85,7 @@
 - `files.push` 方向防提权：`Device` 默认允许向 `Node` 出站推文件，但**绝不默认接收 `Node` 入站推文件**；被攻破的 `Node` 无法向 `Device` 反向投毒。
 - `fwd.tcp` 默认双向全关，且禁止 `Node → Device` 反向转发。
 - 应用服务的例子：节点守护进程的标准策略表（`append_standard_policy`）在八个核心服务之外挂载同人 `Kind::Device → Kind::Node` 扩展服务：`agent.sessions`、`term.list`、`task.list`、`session.items`、`node.events`、`rtc.signal`（均属只读/信令发现，网页网关侧按只读放行）以及 `agent.launch`、`agent.close`（均属节点写/终止动作，网页网关侧强制带外确认，节点侧纵深强制 `Kind::Device` 且名册 `CaughtUp`，`Behind` / `HomeUnreachable` / `Frozen` 一律 fail-closed）；`task.dispatch` 在节点侧亦纵深校验名册 `CaughtUp` 并在网页网关侧强制带外确认。
+- 守护进程加载配置时校验：`pamesh daemon` 启动时按本地身份种类检查 `[[service]]`，本地是 `Kind::Device` 时 `files.push` 的入站放行只接受同人 `Device`（`same-person:device`）；`same-person`、`same-person:node` 和 `member:<指纹>` 都可能放进 `Node`，一律拒绝启动，其中 `member:` 是因为加载时确认不了该成员的种类。理由：允许 `Node → Device` 推文件属 §2 第 1 条的策略放宽红线，配置文件同机 bot 也能改，不能只靠它打开。这项检查要知道本地身份，所以只在守护进程启动时做，`pamesh config validate` 不做。
 
 ---
 
@@ -125,18 +126,20 @@
 1. **① 策略判定**：校验 `PolicyTable::allows`（含网、本地身份、方向、服务精确名、种类不变量、人层与票据）。不通过统一拒为 `Denied`（入站 `nosvc`/`denied`），绝不进入第 ②、③ 步。
 2. **② 名册新鲜度判定**（状态定义见 `docs/specs/e2e.md` §4.1）：
    - `CaughtUp`：全部服务放行。
-   - `Behind`：动作类（`term.input`、`approve`、`screen.input`）拒新开（`RosterStale` / `stale`）；数据类照常放行。
+   - `Behind`：动作类（划分口径见本节末尾）拒新开（`RosterStale` / `stale`）；数据类照常放行。
    - `HomeUnreachable`：动作类拒新开（`HomeUnreachable` / `stale`）；数据类在已有 Link 会话上照常放行，需新建 Link 会话时由 `pa-link` 拒并映射为 `HomeUnreachable`。
    - `Frozen`（含安全锁中毒）：拒绝一切新开（`RosterStale` / `stale`）。
 3. **③ 幂等去重**（§6）：仅前两步均通过后执行，防止未授权请求探测或污染幂等表。
 
 入站 `accept` 与出站 `dial` 完成瞬间再次复核新鲜度，消除异步等待期间的 TOCTOU 窗口。
 
+**动作类与数据类怎么划分**：网关不另抄服务清单，一律看 `pa-proto` 服务目录（`pa_proto::service::ALL_SERVICE_SPECS`）里该服务的 `is_action` 属性（`ServiceId::is_action` 委托过去）。第 ② 步、§2 第 3 条的 `Kind::Device` 限制、§5.2 的运行中监控和 §7.1 派生会话的权限上界（`DerivedScope::for_service` 给动作档）用的都是这一个属性。目前 `is_action` 为真的有 5 个：`term.input`、`screen.input`、`approve`、`agent.launch`、`agent.close`；其余已登记服务，以及没登记的服务名，都按数据类处理（没登记的服务照样要有精确匹配的策略行才放行）。理由：服务目录会增长，规范或代码里手抄的清单迟早和目录对不上；以目录属性为准，新加的动作类服务登记时标上 `is_action`，这些规则就自动套上。
+
 ### 5.2 运行中实时新鲜度监控与重判
 
 `Gate` 后台监控任务订阅底层名册 `changes()`、人层变更、票据变更、策略更新与定时器，对全部活跃通道与派生会话实施实时监管：
 
-| 触发事件 | 动作类通道（`term.input` / `approve` / `screen.input`） | 数据类通道（`term.attach` / `task.dispatch` / `files.push` / `screen.view` / `fwd.tcp`） | 派生会话 |
+| 触发事件 | 动作类通道（§5.1 末尾的 5 个服务：`term.input` / `screen.input` / `approve` / `agent.launch` / `agent.close`） | 数据类通道（其余服务，如 `term.attach` / `task.dispatch` / `files.push` / `screen.view` / `fwd.tcp`） | 派生会话 |
 |---|---|---|---|
 | 进入 `Frozen` 或安全锁中毒 | **立即 RESET**（`frozen`） | **立即 RESET**（`frozen`） | 全部立即关闭 |
 | 进入 `HomeUnreachable` | **立即 RESET**（`home_unreachable`） | 保持打开、照常传输 | 动作通道派生会话立即关闭；数据通道不受影响 |
@@ -151,7 +154,13 @@
 
 ## 6. 幂等去重协议
 
-- **参数载体**：OPEN 参数 JSON 顶层字段 `{"idem":{"at":<u64 ms>,"id":"<32 lower hex>","h":"<64 lower hex>"}}`；网关使用零 AST、深度有界（≤ 32）、≤ 8192 字节的严格 RFC 8259 流式解析器，拒绝重复键、大写 hex、未知字段与尾随垃圾。
+- **参数载体**：OPEN 参数 JSON 顶层字段 `{"idem":{"at":<u64 ms>,"id":"<32 lower hex>","h":"<64 lower hex>"}}`；网关用零 AST、≤ 8192 字节、嵌套深度有界的 RFC 8259 流式解析器（`parse_open_params`）只取顶层的 `idem` 与可选 `ticket` 两个键，各层查的东西不一样：
+  - 整体：空参数合法（当作没有 `idem`、`ticket`）；超过 8192 字节、不是合法 UTF-8 或 JSON、值后面还有尾随垃圾都拒；嵌套深度从顶层值算第 0 层，每进一层对象或数组加 1，第 33 层上出现任何值就拒（`MAX_JSON_DEPTH` = 32）。顶层不是对象（数组、数字、`null` 等）不算错，当作没有 `idem`、`ticket`。
+  - 顶层对象：`idem`、`ticket` 各自只能出现一次，重复即拒（键名按 JSON 转义解码后比，`"\u0069dem"` 也算 `idem`）；其余顶层键是应用自己的参数，网关只做语法检查后跳过，不拒未知键，也不查它们重不重复。
+  - `idem` 对象内：必须恰好是 `at`、`id`、`h` 三个键，重复、缺少、多出未知键都拒；`at` 是不带符号、小数、指数和前导零的 u64，`id`、`h` 必须是定长小写 hex（大写拒）。
+  - `ticket`：只能是非空字符串（≤ 4096 字节）或 `null`。
+  - 解析失败在 §5.1 第 ③ 步才报：入站回 `idem_invalid`，出站 `Gate::open` 报 `GateError::Transport`。
+  - 理由：网关只为自己要读的两个键负责，这两个键不许重复，网关读到的 `idem`、`ticket` 就没有歧义（重复键是不同 JSON 解析器各取一个值的常见来源）；其余字段归应用解析，应用在意重复键的话要由它自己的解析器拒。
 - **隔离键**：`(net, local_identity, peer_fpr, service, id)` —— 按 `(net, local_identity)` 严格隔离，使用对端 FPR（不用可复用的 cid）。
 - **时钟偏差换算口径**：`pa-link` 的 `off_ms` 定义为 `本地墙钟 - 对方墙钟`，因此发送方签发时刻 `at` 换算到本地墙钟坐标为 **`at_local = at + off_ms`**（正偏差表示对方钟慢、负偏差表示对方钟快）。
 - **时间窗与重启防重放（拒回 `stale`）**：
@@ -175,8 +184,8 @@
 
 - 每条 `GateChannel` 根据其服务名与可选票据到期时刻拥有不可逾越的权限上界 `DerivedScope { allow_read, allow_write, allow_action, max_expires_at_ms }`：
   - `screen.view` / `term.attach`：仅 `allow_read = true`；
-  - `screen.input` / `term.input` / `approve`：`allow_read = allow_write = allow_action = true`；
-  - `fwd.tcp` / `files.push` / `task.dispatch`：`allow_read = allow_write = true, allow_action = false`。
+  - 动作类服务（`is_action` 为真，口径见 §5.1 末尾；目前是 `term.input`、`screen.input`、`approve`、`agent.launch`、`agent.close`）：`allow_read = allow_write = allow_action = true`；
+  - 其余服务（如 `fwd.tcp` / `files.push` / `task.dispatch`，也包括没登记的服务名）：`allow_read = allow_write = true, allow_action = false`。
 - 派生会话（及多级子派生会话）必须满足 `child.scope ⊆ parent.scope`（含到期时刻不得晚于或消除父级上限）及种类兼容约束：
   - `WebRtcMedia`：仅允许挂在 `screen.view` / `screen.input` 下且 `allow_action = false`，每通道最多 **1 个**；
   - `WebRtcInput`：仅允许挂在 `screen.input` 下（只读 `screen.view` 硬拒），每通道最多 **1 个**；

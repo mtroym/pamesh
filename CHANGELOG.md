@@ -19,10 +19,18 @@
   （支持 `--no-default-features --features link` 构建不含 Hub 引擎的轻量客户端）。
 - `pamesh daemon` 完整实现「名册里 Hub 自带的 STUN → 本机配置 → 内置兜底」STUN 解析链、`pamesh.ping` 端到端探活、
   基于 `0600` UDS 套接字的本机控制与事件接口 Local API v1（`status` / `peers` / `roster` / `link_status` / `events` / `ping` / `open` / `serve` 两阶段 `manual_accept`、机器可读错误码、`Note::HubLost` 对齐与 `[api].max_connections` 配置），
-  支持按服务声明 `class = "data" | "action"` 与通用 `require_fresh_roster` 名册新鲜度门控（详见 [docs/specs/local-api.md](docs/specs/local-api.md)），并保留禁用 `fwd.tcp`；内置 `tracing` 日志订阅器（支持 `PAMESH_LOG` / `RUST_LOG` 与 `-v`）。
+  支持按服务声明 `class = "data" | "action"`（`action` 仅限内置动作类服务，见下一条）与通用 `require_fresh_roster` 名册新鲜度门控（详见 [docs/specs/local-api.md](docs/specs/local-api.md)），并保留禁用 `fwd.tcp`；内置 `tracing` 日志订阅器（支持 `PAMESH_LOG` / `RUST_LOG` 与 `-v`）。
+- `pamesh daemon` 加载 `[[service]]` 时拒绝违反安全公理的配置：本机身份是设备时，`files.push` 的入站放行只接受 `same-person:device`，
+  `same-person`、`same-person:node`、`member:<指纹>` 都可能放进节点，启动即报错，因为允许节点向设备推文件是放宽红线，不能只靠改配置文件打开；
+  自定义服务名不能声明 `class = "action"`（配置加载和 UDS `serve` 都拒），因为网关只按内置服务名执行「动作类只收设备」，自定义名标成动作类在网关里不生效
+  （详见 [docs/specs/gate-policy.md](docs/specs/gate-policy.md) §3.2、[docs/specs/local-api.md](docs/specs/local-api.md) §3）。
+- `pamesh daemon` 在 info 级别就能看到网络层的关键状态变化，每次变化只记一条：Hub 上线、掉线（hub id、区域、原因；
+  从没连上过的 Hub 第一次连不上也记一条，之后每轮重试不再记）；中继会话从一台 Hub 的 Relay 换到另一台（旧、新 hub id 和换路由的原因）；
+  名册状态切换（旧 → 新，带挂载状态、头序号和冻结原因），热追平泵起来时记一次当时的状态。日志里只有标识（hub id、区域、路径名、
+  本端 / 对端 cid、会话号、网络 id）、原因、关闭码和名册状态，不含令牌、URL 和对面发来的错误原文。守护进程的日志过滤以前漏了 `pamesh-runtime`，它的日志被当成第三方封顶在 WARN，现在按选定级别输出。
 - 支持全局 `--recovery-key-file`（从 `0600` 文件读取离线恢复/组/人密钥）与 `--recovery-key-out`（`0600` 原子新建落盘），
   确保 `--json` 模式输出纯净可解析 JSON；`pamesh join-info` 在未传 Hub 令牌时回退展示本地已缓存名册摘要。
-- 多 Hub 环境下，高优 Hub 恢复在线后由主控方按受控单次 `Failback` 建路探测并将既有慢速 Relay 会话平滑回切至高优 Hub。
+- 多 Hub 环境下的 Relay 回切：比会话当前发送 Relay 所在 Hub 优先（先按区域、再按登记顺序）的 Hub 回来时，主控方在所有比当前更优先、还没挂进会话的 Hub 里，按选路顺序经第一台连得上的建一条 Relay 挂进会话（不一定是回来的那台；一次最多试 3 次），发送路由切不切仍按既有的延迟门槛判。「回来」指这台 Hub 换上了新连接、或能力从不齐变齐（`HubEvent::Back`）；Hub 卡顿但连接没断时不触发，见下方「已知限制」。
 - `pamesh netcheck` 修复全局 `--timeout` 与子命令 `--timeout` 的参数定义冲突，并支持重复或逗号分隔传入 `--stun`。
 - `pamesh config validate <路径>` 修复全局 `--path` 与位置参数的参数定义冲突（以前一解析就 panic）。
 - 部署单元模板（[deploy/pamesh.service](deploy/pamesh.service)、[deploy/pamesh-node.service](deploy/pamesh-node.service)、
@@ -43,6 +51,10 @@
   - [docs/specs/hub-protocol.md](docs/specs/hub-protocol.md)：令牌空间 `<net>/…` 的写保护；`/hub` 信箱的完整线协议（帧、seq 和游标、关闭码和上限、who/sig 信令和 `sig_ack` 半开检测）；`/relay` 的关闭码、计时器和写超时；TURN 的对端黑名单、和 RFC 不一致处与已知限制；SQLite 要求；探测连接（§10）；Hub 内存预算表（§11）。
   - [docs/specs/e2e.md](docs/specs/e2e.md)：home 上每台设备的名册增长配额、组级和人级两级优先与基准、信箱 home 的解析；编码约定和公钥、签名校验规则（§6）。创世条目的签名要求按实现改正为 Member、Group、Person 三个签名块。
   - [docs/specs/link-protocol.md](docs/specs/link-protocol.md)：候选地址的过滤、通告、截断、收发过滤和网络变化处理（§9）；§6 标题改为「直连升级与有流退避缩短」，节号不变。
+- 规范按实现改正（只改说法，行为不变）：
+  - [docs/specs/gate-policy.md](docs/specs/gate-policy.md) §6：OPEN 参数解析只对顶层的 `idem`、`ticket` 和 `idem` 对象内部从严（重复、未知、缺少都拒），其余顶层键是应用参数，不拒未知键也不查重复；嵌套深度按 `MAX_JSON_DEPTH` 的实际边界写。
+  - [docs/specs/gate-policy.md](docs/specs/gate-policy.md) §2、§5.1、§5.2、§7.1：动作类服务按服务目录的 `is_action` 属性划分，清单补上 `agent.launch`、`agent.close`，共 5 个；§7.1 派生会话权限上界的动作档也按这个属性给，只读档（`screen.view`、`term.attach`）以外的其余服务（含没登记的服务名）都是读写档。
+  - [docs/specs/link-protocol.md](docs/specs/link-protocol.md) §4：多 Hub 选路和回切的优先级实际是先按区域、再按登记顺序，`rtt_ms` 是预留字段（`pa-link` 不量，仓库里非测试代码构造时都填 `None`）；节末写明回切只在 `HubEvent::Back` 时触发和由此带来的限制。
 
 ### 已知限制
 
@@ -53,3 +65,4 @@
 - 协议和实现都还没有经过外部安全审计。
 - 和 Tailscale 同时用时，设备之间的直连不走 tailnet 的地址。
 - 同机双角色在用户级服务或 `--user` 模式下无法向独立 UID 降权；首次安装依赖 GitHub HTTPS 与 `SHA256SUMS` 校验，后续升级通过 `pamesh upgrade` 校验 Ed25519 签名清单。
+- 多 Hub 时，高优 Hub 卡顿但信箱连接没断，会话落到低优 Hub 的 Relay 上以后不会自动回切，要等高优 Hub 的连接被判死、重连上以后（见 [docs/specs/link-protocol.md](docs/specs/link-protocol.md) §4 末尾）。

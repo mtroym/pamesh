@@ -175,6 +175,8 @@ impl GateOptions {
 pub struct GateHubMeta {
     pub hub_id: String,
     pub zone: GateHubZone,
+    /// 到这台 Hub 的往返时延（毫秒），预留字段：网关自己不量，仓库里构造它的地方也都填 `None`。填了值的话，多 Hub 选路和
+    /// 回切比高低时同区域内按它升序排；都是 `None` 时就是先按区域、再按登记顺序（`docs/specs/link-protocol.md` §4）。
     pub rtt_ms: Option<u32>,
 }
 

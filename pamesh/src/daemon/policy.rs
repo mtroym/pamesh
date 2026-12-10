@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use pa_gate::{PeerSelector, PolicyDir, PolicyError, PolicyRule, PolicyTable, SVC_FWD_TCP, ServiceId};
+use pa_gate::{PeerSelector, PolicyDir, PolicyError, PolicyRule, PolicyTable, SVC_FILES_PUSH, SVC_FWD_TCP, ServiceId};
 use pa_proto::id::{Fpr, Kind, NetGenesis};
 
 use crate::config::{ServiceConfig, ServiceDirection, parse_fpr_hex};
@@ -35,10 +35,20 @@ pub fn parse_app_service_id(name: &str) -> PameshResult<ServiceId> {
     Ok(sid)
 }
 
+/// 自定义服务名声明 `class = "action"` 时的错误说明（配置加载与 UDS `serve` 共用，口径一致）。
+pub(crate) fn custom_action_class_msg(name: &str) -> String {
+    format!(
+        "服务 {name:?} 不是内置动作类服务，不能声明 class = \"action\"：网关只按内置服务名执行动作类约束（只收设备、名册须追平），\
+         自定义名标成 action 并不会让网关只收设备；要名册追平门控请用 class = \"data\" 加 require_fresh_roster = true，\
+         只想让设备打开请把 allow 设为 \"same-person:device\""
+    )
+}
+
 /// 校验通过本机配置或 UDS 接口接入的应用服务名与类别：
 /// - `class` 仅允许 `"data"` 或 `"action"`；
 /// - 拒绝 `fwd.tcp` 与内置 `pamesh.ping`；
-/// - 内置动作类服务（`ServiceId::is_action()`）要求 `class == "action"`。
+/// - 内置动作类服务（`ServiceId::is_action()`）要求 `class == "action"`；
+/// - 非内置动作类的服务名不能声明 `class == "action"`（理由见函数体）。
 pub fn validate_service_name(name: &str, class: &str) -> PameshResult<ServiceId> {
     let class = class.trim();
     if class != "data" && class != "action" {
@@ -47,6 +57,11 @@ pub fn validate_service_name(name: &str, class: &str) -> PameshResult<ServiceId>
     let sid = parse_app_service_id(name)?;
     if sid.is_action() && class != "action" {
         return Err(PameshError::InvalidArg(format!("内置动作类服务 {name:?} 必须设置 class=\"action\"")));
+    }
+    // 网关只按内置服务名认动作类（`ServiceId::is_action`）：「只收设备、本端是设备才能发起、名册不新鲜即拒」都挂在服务名上。
+    // 自定义名标成 action 在网关里不生效，节点照样能打开它，「动作类只收设备」就被一行配置绕开了，所以不让这么声明。
+    if !sid.is_action() && class == "action" {
+        return Err(PameshError::InvalidArg(custom_action_class_msg(sid.as_str())));
     }
     Ok(sid)
 }
@@ -89,8 +104,39 @@ fn parse_allow_selector(raw: &str, svc_name: &str) -> PameshResult<PeerSelector>
     }
 }
 
+/// 设备绝不收节点推来的 `files.push`（`docs/specs/gate-policy.md` §2 第 1 条、§3.2）。
+///
+/// 网关判定期不拦这一条：它是默认矩阵的取舍、能被显式策略行打开，不是编死的不变量；而配置文件同机 bot 也能改，
+/// 放宽红线不能只靠改配置文件生效，所以守护进程加载配置时就拒。`member:` 指纹在加载时确认不了对方是设备还是节点
+/// （名册可能还没追平，策略表加载后也不再按种类复核），一律按可能是节点处理。
+fn check_device_inbound_files_push(
+    local_kind: Kind,
+    dir: PolicyDir,
+    sid: &ServiceId,
+    selector: PeerSelector,
+    raw_selector: &str,
+) -> PameshResult<()> {
+    if local_kind != Kind::Device || dir != PolicyDir::Inbound || *sid != SVC_FILES_PUSH {
+        return Ok(());
+    }
+    let may_match_node = match selector {
+        PeerSelector::SamePersonKind(k) => k != Kind::Device,
+        PeerSelector::SamePerson | PeerSelector::Member(_) | PeerSelector::CrossPerson => true,
+    };
+    if !may_match_node {
+        return Ok(());
+    }
+    Err(PameshError::Config(format!(
+        "[[service]] \"files.push\" 的入站放行 {:?} 可能放进节点：本机身份是设备，设备不收节点推来的 files.push\
+         （docs/specs/gate-policy.md §3.2）；只收同人设备推来的文件请改用 \"same-person:device\"，只往外推文件请设 direction = \"outbound\"",
+        raw_selector.trim()
+    )))
+}
+
 /// 按配置构造单身份网关策略表：默认仅开放内置同人 `pamesh.ping`，外加配置明确放行的服务（默认拒）。
-pub fn build_policy_table(net: NetGenesis, local_fpr: Fpr, services: &[ServiceConfig]) -> PameshResult<PolicyTable> {
+///
+/// `local_kind` 是本地身份的种类：有的安全公理只对设备成立（设备不收节点推来的 `files.push`），违反的配置加载即拒。
+pub fn build_policy_table(net: NetGenesis, local_fpr: Fpr, local_kind: Kind, services: &[ServiceConfig]) -> PameshResult<PolicyTable> {
     let mut table = PolicyTable::new();
     let ping_id = ping_service_id();
     table.insert(PolicyRule::same_person(net, local_fpr, PolicyDir::Inbound, ping_id.clone(), PeerSelector::SamePerson))?;
@@ -109,6 +155,7 @@ pub fn build_policy_table(net: NetGenesis, local_fpr: Fpr, services: &[ServiceCo
         for rule_str in &svc.allow {
             let selector = parse_allow_selector(rule_str, &svc.name)?;
             for &dir in dirs {
+                check_device_inbound_files_push(local_kind, dir, &sid, selector, rule_str)?;
                 match table.insert(PolicyRule::same_person(net, local_fpr, dir, sid.clone(), selector)) {
                     Ok(()) | Err(PolicyError::Duplicate) => {}
                     Err(e) => return Err(e.into()),
@@ -118,3 +165,7 @@ pub fn build_policy_table(net: NetGenesis, local_fpr: Fpr, services: &[ServiceCo
     }
     Ok(table)
 }
+
+#[cfg(test)]
+#[path = "policy_tests.rs"]
+mod tests;

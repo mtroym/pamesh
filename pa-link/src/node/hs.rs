@@ -742,7 +742,8 @@ pub(crate) async fn relay_route_candidates(
 
 /// Relay 路由的发起方（`docs/specs/link-protocol.md` §4）：
 /// 1. 检查本地/对端在册、名册状态（`New` 需 `CaughtUp`，`Resume` 允许 `Behind`、`HomeUnreachable`）与 `ConnPolicy::check(Outbound, Relay)`；
-/// 2. 经 `select_relay_hubs` 按 `who` 选共同 Hub 并按同域/RTT/近期失败排序；
+/// 2. 经 `select_relay_hubs` 按 `who` 选候选 Hub：健康的在前、共同 Hub 先于回退 Hub（细则见该函数文档），共同 Hub 之间按
+///    `hub_sort_key` 排（实际是先区域、再登记顺序，`rtt_ms` 是预留字段，见 `docs/specs/link-protocol.md` §4）；
 /// 3. 按序尝试，Hub 相关失败立即无退避换下一台候选 Hub，全部耗尽才返回错误触发退避。
 pub(crate) async fn relay_route(node: &Arc<Node>, peer: &LinkPeer, mode: Mode) -> Result<Transport, String> {
     let candidates = node.select_relay_hubs(peer).await?;

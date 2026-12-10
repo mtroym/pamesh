@@ -97,6 +97,23 @@ pub(crate) struct SessNet {
     pub last_activity: Option<(bool, bool)>,
     /// 下次周期性重同步对称 NAT / 端口映射状态的时刻。
     pub next_activity_sync: Option<Instant>,
+    /// 当前发送路由所在的 Hub（发送路由是 Relay 时；换到直连、管道时清掉）。只给「中继会话换了 Hub」的日志用。
+    pub send_hub: Option<String>,
+}
+
+impl SessNet {
+    /// 发送路由换成了 `to`（`LinkEvent::Switched`）：记下它所在的 Hub，从一台 Hub 的 Relay 换到另一台 Hub 的 Relay 时
+    /// 返回（旧 Hub，新 Hub）。
+    ///
+    /// 旧 Hub 用这里记下的，不按 `Switched::from` 查：发送路由死了才换的，`from` 是 `None`，那条路由在 `relay_hubs` 里的
+    /// 登记也可能已经被读写协程清掉了。中间换到过直连、管道的不算换 Hub：那时发送路由不在任何 Hub 上。
+    pub(crate) fn send_moved(&mut self, to: RouteId) -> Option<(String, String)> {
+        let new = self.relay_hubs.get(&to).cloned();
+        match (std::mem::replace(&mut self.send_hub, new.clone()), new) {
+            (Some(old), Some(new)) if old != new => Some((old, new)),
+            _ => None,
+        }
+    }
 }
 
 impl Sess {

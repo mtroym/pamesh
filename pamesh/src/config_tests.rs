@@ -182,3 +182,31 @@ fn effective_stun_chain_matches_contract() {
     let empty_cfg = resolve_effective_stun_specs(&hub_stuns, &[]);
     assert_eq!(empty_cfg, vec!["203.0.113.20:3478", "198.51.100.30:3478", DEFAULT_STUN_SERVERS[0], DEFAULT_STUN_SERVERS[1],]);
 }
+
+#[test]
+fn config_rejects_custom_service_declared_action() {
+    // 网关只按内置服务名认动作类（只收设备、名册落后即拒），自定义名写 class = "action" 在网关里不生效，加载即拒。
+    let custom_action = r#"
+[[service]]
+name = "myapp.exec"
+class = "action"
+direction = "inbound"
+allow = ["same-person:device"]
+"#;
+    match PameshConfig::from_toml_str(custom_action) {
+        Err(PameshError::Config(msg)) => assert!(msg.contains("不是内置动作类服务"), "错误信息没说清原因：{msg}"),
+        other => panic!("自定义名声明 class = \"action\" 应报配置错误，实际是 {other:?}"),
+    }
+
+    // 想要同样的新鲜度门控，用 data + require_fresh_roster。
+    let custom_fresh = r#"
+[[service]]
+name = "myapp.exec"
+class = "data"
+require_fresh_roster = true
+direction = "inbound"
+allow = ["same-person:device"]
+"#;
+    let cfg = PameshConfig::from_toml_str(custom_fresh).expect("自定义服务用 data + require_fresh_roster 合法");
+    assert!(cfg.service[0].effective_require_fresh_roster());
+}

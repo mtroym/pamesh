@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use pa_client::conn::{ConnConfig, Event as ConnEvent};
+use pa_client::conn::{Cause, ConnConfig, Event as ConnEvent, Why};
 use pa_client::mailbox::{Client as MailboxClient, ClientEvent, Config as MailboxConfig, Inbox, Note, Peer};
 use pa_client::{Path as HubPath, Token};
 use pa_e2e::{FeederGuard, HubLinkEvent, HubLinkLog, SharedRoster};
@@ -164,7 +164,69 @@ pub(crate) struct PumpIn {
     pub(crate) hooks: RosterHooks,
     pub(crate) status: Arc<Mutex<HubStatusSnapshot>>,
     pub(crate) heads: Arc<Mutex<BTreeMap<String, i64>>>,
+    /// 这台 Hub 的区域（只用于上线 / 掉线日志）。
+    pub(crate) zone: GateHubZone,
     pub(crate) on_change: Option<HubChangeCallback>,
+}
+
+/// 一个连接事件里给上线 / 掉线日志用的那点东西，在 [`update_status`] 拿走事件之前取。只取枚举、路径名和关闭码：
+/// `Segment::err`、`close_reason` 可能带对面发来的原文，路径的 URL 不进日志。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LinkHint {
+    Up { why: Why, path: String },
+    Down { cause: Cause, close_code: Option<u16> },
+    AllFailed,
+}
+
+impl LinkHint {
+    pub(crate) fn of(ev: &ClientEvent) -> Option<Self> {
+        match ev {
+            ClientEvent::Conn(ConnEvent::Up { why, path, .. }) => Some(Self::Up { why: *why, path: path.clone() }),
+            ClientEvent::Conn(ConnEvent::Down { segment, .. }) => Some(Self::Down { cause: segment.cause, close_code: segment.close_code }),
+            ClientEvent::Conn(ConnEvent::AllFailed) => Some(Self::AllFailed),
+            _ => None,
+        }
+    }
+}
+
+/// Hub 连线翻转的检测：泵每处理一个事件问一次，只在「连着」和「断了」之间翻转时报。
+///
+/// 「断了」只认 `Down` / `AllFailed` 或之前连着：首连时先到的 welcome 不算掉线；从没连上过的 Hub 第一次报连不上记一次，
+/// 之后每轮重试的 `AllFailed` 不再记。
+#[derive(Debug, Default)]
+pub(crate) struct HubUpDown(Option<bool>);
+
+impl HubUpDown {
+    /// `connected`：事件处理完以后连没连着。返回 `Some(true)` = 刚上线，`Some(false)` = 刚掉线，`None` = 没翻转。
+    pub(crate) fn observe(&mut self, connected: bool, hint: Option<&LinkHint>) -> Option<bool> {
+        let now = if connected {
+            true
+        } else if matches!(hint, Some(LinkHint::Down { .. } | LinkHint::AllFailed)) || self.0 == Some(true) {
+            false
+        } else {
+            return None;
+        };
+        if self.0 == Some(now) {
+            return None;
+        }
+        self.0 = Some(now);
+        Some(now)
+    }
+}
+
+/// Hub 上线 / 掉线的 info 日志（只在 [`HubUpDown::observe`] 报翻转时调，调用方已放开状态锁）。
+pub(crate) fn log_hub_flip(hub_id: &str, zone: GateHubZone, up: bool, hint: Option<&LinkHint>) {
+    let (path, reason, close_code) = match hint {
+        Some(LinkHint::Up { why, path }) => (Some(path.as_str()), format!("{why:?}"), None),
+        Some(LinkHint::Down { cause, close_code }) => (None, format!("{cause:?}"), *close_code),
+        Some(LinkHint::AllFailed) => (None, "all_failed".to_owned(), None),
+        None => (None, "unknown".to_owned(), None),
+    };
+    if up {
+        tracing::info!(hub = %hub_id, zone = %zone, path, reason = %reason, "hub up");
+    } else {
+        tracing::info!(hub = %hub_id, zone = %zone, reason = %reason, close_code, "hub down");
+    }
 }
 
 pub(crate) fn feed_rosters(hooks: &RosterHooks, ev: &HubLinkEvent) -> Option<u64> {
@@ -206,37 +268,54 @@ pub(crate) fn attach_roster(hooks: &RosterHooks, guards: &GuardTx, shared: Arc<S
     Ok(())
 }
 
+/// 事件泵处理一个连接事件的同步部分：`HubLost` 先让名册重新核对，再喂名册、更新状态快照；连线翻转时放开状态锁以后记一条 info。
+/// 返回要通知宿主的快照（没变化为 `None`）；状态锁中毒返回错误，泵随之退出。
+pub(crate) fn pump_step(
+    ev: ClientEvent,
+    hooks: &RosterHooks,
+    status: &Mutex<HubStatusSnapshot>,
+    heads: &Mutex<BTreeMap<String, i64>>,
+    zone: GateHubZone,
+    updown: &mut HubUpDown,
+) -> Result<Option<HubStatusSnapshot>, HubLinkError> {
+    let ts = now_unix_ms();
+    let is_reset_note = matches!(&ev, ClientEvent::Note(Note::HubLost { .. } | Note::CursorAhead { .. }));
+    if matches!(&ev, ClientEvent::Note(Note::HubLost { .. })) {
+        handle_hub_lost(hooks);
+    }
+    let hint = LinkHint::of(&ev);
+    let active = pa_gate::hub_link_event(&ev).map(|le| feed_rosters(hooks, &le));
+    let (notify, flip) = {
+        let mut st = status.lock().map_err(|_| HubLinkError::LockPoisoned)?;
+        let prev_conn = st.connected;
+        let prev_path = st.active_path.clone();
+        let prev_ev = st.last_event.clone();
+        st.updated_at_ms = ts;
+        update_status(&mut st, ev, active, heads);
+        let changed = is_reset_note || st.connected != prev_conn || st.active_path != prev_path || st.last_event != prev_ev;
+        let flip = updown.observe(st.connected, hint.as_ref()).map(|up| (up, st.hub_id.clone()));
+        (changed.then(|| st.clone()), flip)
+    };
+    if let Some((up, hub_id)) = flip {
+        log_hub_flip(&hub_id, zone, up, hint.as_ref());
+    }
+    Ok(notify)
+}
+
 pub(crate) async fn run_event_pump(p: PumpIn, beat_every: Duration) {
-    let PumpIn { mut events, guards: mut guards_rx, hooks, status, heads, on_change } = p;
+    let PumpIn { mut events, guards: mut guards_rx, hooks, status, heads, zone, on_change } = p;
     let mut guards: Vec<FeederGuard> = Vec::new();
     let mut guards_open = true;
+    let mut updown = HubUpDown::default();
     let mut beat = tokio::time::interval(beat_every);
     beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             ev = events.recv() => {
                 let Some(ev) = ev else { break };
-                let ts = now_unix_ms();
-                let is_reset_note = matches!(&ev, ClientEvent::Note(Note::HubLost { .. } | Note::CursorAhead { .. }));
-                if matches!(&ev, ClientEvent::Note(Note::HubLost { .. })) {
-                    handle_hub_lost(&hooks);
-                }
-                let active = pa_gate::hub_link_event(&ev).map(|le| feed_rosters(&hooks, &le));
-                let notify_snap = {
-                    let Ok(mut st) = status.lock() else {
-                        tracing::error!("hub status lock poisoned; stopping event pump");
-                        break;
-                    };
-                    let prev_conn = st.connected;
-                    let prev_path = st.active_path.clone();
-                    let prev_ev = st.last_event.clone();
-                    st.updated_at_ms = ts;
-                    update_status(&mut st, ev, active, &heads);
-                    let changed = is_reset_note
-                        || st.connected != prev_conn
-                        || st.active_path != prev_path
-                        || st.last_event != prev_ev;
-                    if changed { Some(st.clone()) } else { None }
+                let Ok(notify_snap) = pump_step(ev, &hooks, &status, &heads, zone, &mut updown) else {
+                    tracing::error!("hub status lock poisoned; stopping event pump");
+                    break;
                 };
                 if let (Some(snap), Some(cb)) = (notify_snap, &on_change) {
                     cb(&snap);
@@ -386,6 +465,7 @@ impl HubConnection {
             hooks: roster_hooks.clone(),
             status: status.clone(),
             heads: welcome_heads.clone(),
+            zone: cfg.zone,
             on_change: cfg.on_change,
         };
         let pump = tokio::spawn(run_event_pump(pin, PUMP_BEAT_EVERY));
