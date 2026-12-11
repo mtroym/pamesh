@@ -264,8 +264,9 @@ async fn behind_queues_signal_until_caught_up() {
         let tb = Timing { relay_paired_wait: secs(15), dial_timeout: secs(40), ..fast_timing() };
         let b = Agent::start(&r, ib, vec![hub.path()], &hub.token, tb.clone()).await;
         wait_for("两边都连上 Hub", secs(10), || a.client.current().is_some() && b.client.current().is_some()).await;
-        let head = a.roster.head();
-        a.roster.note_newer_head(&Fpr(r.dev.fpr().0), RosterHead { n: head.n + 1, acc: [9; 32] });
+        // device 报的是真名册头：下一条（加 node-c）先造好，等信令排上了再发到 Hub
+        let e = r.add(Identity::generate("node-c").unwrap().member(EKind::Node));
+        a.roster.note_newer_head(&Fpr(r.dev.fpr().0), head_after(a.roster.head(), &e));
         assert_eq!(a.roster.state(), RosterState::Behind, "device 报了更新的名册头：A 落后");
 
         let pairs_before = hub.count_ev("relay_pair");
@@ -278,7 +279,6 @@ async fn behind_queues_signal_until_caught_up() {
         assert_eq!(hub.count_ev("relay_pair"), pairs_before);
         assert_eq!(a.roster.state(), RosterState::Behind);
 
-        let e = r.add(Identity::generate("node-c").unwrap().member(EKind::Node));
         pubr.publish(&[e]).await;
         let mut ch = dial.await.unwrap().expect("A 追平以后接着处理排着的信令，B 连上");
         let dt = t0.elapsed();

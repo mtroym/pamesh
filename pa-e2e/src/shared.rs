@@ -11,6 +11,7 @@
 //! - 严禁 `into_inner()`：锁中毒后全局 fail-closed，同时阻断全部挂载身份的 `seal`/`handle`/`propose` 与 Link。
 //!
 //! 子模块分工：
+//! - `checkpoint`：对端名册头检查点（报来的 `(n, h)` 按报头者记下，名册长到第 n 条时核对哈希，对不上按分叉冻结）；
 //! - `dispatcher`：锁外事件派发器（`EventDispatcher`），隔离回调重入与 panic；
 //! - `feeder`：名册喂入方存活凭据 [`FeederGuard`]（按 [`FeederRole`] 分开记）；
 //! - `inner`：`SharedInner` 无锁核心状态定义、连接/欢迎/定时器、喂入方存活与 `RosterState` 状态机；
@@ -30,6 +31,9 @@ use crate::roster::{Change, Entry, Head, HeadStatus, Rec, Roster, RosterError};
 use crate::session_types::{Clock, DEFAULT_ROSTER_CONV, Error, Event, EventSink, Incoming, Proposal, ProposalStatus};
 use crate::store::{HighWaterStore, State, StateStore, StoreError, open_dir_split};
 
+mod checkpoint;
+#[cfg(test)]
+mod checkpoint_tests;
 mod dispatcher;
 mod feeder;
 #[cfg(test)]
@@ -471,6 +475,9 @@ impl SharedRoster {
     }
 
     /// 上报经密码学认证的对端名册头（如 Link 握手）；只有 `Kind::Device` 会触发冻结或落后；放锁后交付回调。
+    ///
+    /// 返回比对结果（不理的回 `None`：已冻结、名册为空、报头者不在册或已吊销、连着 home 时判为离谱）。同一台 device 对同一个
+    /// 未来位置前后报了两个哈希时当场冻结、回 `Forked`，和本端已有位置对不上一样（`docs/specs/e2e.md` §4.1「对端名册头检查点」）。
     pub fn note_peer_head(&self, signer: &Fpr, head: Head) -> Result<Option<HeadStatus>, Error> {
         let mut evs = Vec::new();
         let st = {
@@ -533,8 +540,9 @@ impl SharedRoster {
     ///   的条数 + 16」封顶：离谱的名册头最多拦到名册从放弃那一刻再长 16 条；报来那一刻不超过本端 + 16
     ///   的真名册头不受影响，Hub 造出什么事件序列都抹不掉。从上一次记下这个名册头起名册没长的，同一个名册头再报不重新等；
     ///   同一封信不管被投多少次只按第一次处理记一段（`docs/specs/e2e.md` §3.2 第 6 步、§4.1）。
-    ///   「条目到达」只按条数判：Hub 在被扣的位置送另一条签名合法的
-    ///   条目也算到达、当场解除（已知限制：现在不核对那一条的哈希，应该是哈希对不上就冻结，`docs/specs/e2e.md` §4.1）；
+    ///   这里按条数解除；名册长到报的位置那一刻另由检查点核对哈希：Hub 在被扣的位置（或更早）送另一条签名合法的条目，
+    ///   哈希对不上，当场按分叉冻结（[`Self::roster_state`] 报 `Frozen`）。被封顶的名册头在封顶处按条数解除，哈希要等名册
+    ///   长到它报的位置才核对（已知限制「被封顶的名册头只能事后核对」，`docs/specs/e2e.md` §4.1）；
     /// - 影子重放还没追上本端已经应用的条数（Hub 回滚、本端又没有高水位挡着时，`roster_state()` 重放到 Hub 报的旧头
     ///   就报 `CaughtUp`）。Hub 真丢了那几条时，要等它补回来或者进程重启；重启以后本端就忘了那几条，其中的吊销在本端失效，
     ///   直到 Hub 补回或者重新吊销（`docs/specs/e2e.md` §4.1）。

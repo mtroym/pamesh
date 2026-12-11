@@ -696,6 +696,88 @@ fn open_dir_persists_roster_high_across_restart_blocks_rollback() {
     assert!(matches!(s_node2.seal("n/mac-node/out", Class::Data, b"secret"), Err(Error::RosterBehind)));
 }
 
+/// 5b. `MemberSession::open_dir_read_only`（`pamesh roster head` 用）：落盘的高水位只核对、不推进，目录里的文件一个字节都不改，
+/// 照样拿目录锁。
+/// - 照常打开推进到第 2 条、落盘；只读打开以后名册长到第 5 条、追平，内存里的高水位跟着走，盘上的文件不变（照常打开的话
+///   `roster_high.json` 会落到第 5 条，下一次运行就把这次 Hub 给的那一段当成以前钉住的）；
+/// - 只读打开期间照常打开同一个目录报 `Locked`，照常打开（守护进程就是这样）期间只读打开也报 `Locked`；
+/// - 只核对照样拦：Hub 在第 2 条换一条别的，只读打开的名册长到第 2 条就按分叉冻结，盘上照样不变。
+#[test]
+fn open_dir_read_only_checks_high_water_without_persisting() {
+    let clk = FakeClock::new();
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("dev");
+    let (dev, rk, g0) = create_first_device(&dir, "mac-dev", clk.now_ms()).unwrap();
+    let victim = Identity::generate("stolen-dev").unwrap();
+    let mut truth = Roster::new(g0.hash());
+    truth.apply(g0.bytes()).unwrap();
+    let mut all = vec![g0.clone()];
+    for i in 0..5 {
+        let e = match i {
+            1 => truth.new_add(&dev, victim.member(Kind::Device), clk.now_ms()).unwrap(),
+            4 => truth.new_revoke(&rk, victim.fpr(), false, clk.now_ms()).unwrap(),
+            _ => truth.new_add(&dev, Identity::generate(&format!("box{i}")).unwrap().member(Kind::Node), clk.now_ms()).unwrap(),
+        };
+        truth.apply(e.bytes()).unwrap();
+        all.push(e);
+    }
+    let new_shared = || {
+        let cfg = SharedRosterConfig { roster_conv: DEFAULT_ROSTER_CONV.into(), clock: clk.clock(), ..SharedRosterConfig::default() };
+        Arc::new(SharedRoster::new(NetGenesis(g0.hash()), cfg).unwrap())
+    };
+    let mcfg = || MemberConfig { clock: clk.clock(), events: None };
+    let feed = |s: &MemberSession, entries: &[Entry]| {
+        for (i, e) in entries.iter().enumerate() {
+            let _ = s.handle(&inc(DEFAULT_ROSTER_CONV, i as i64 + 1, "mac-dev", e.bytes()));
+        }
+    };
+    // 目录里每个文件的名字和内容（比较时不打印内容：identity.json 里有私钥）
+    let files = || {
+        let mut v: Vec<(String, Vec<u8>)> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), fs::read(e.path()).unwrap()))
+            .collect();
+        v.sort();
+        v
+    };
+    let locked = |r: Result<MemberSession, Error>| matches!(r, Err(Error::Store(StoreError::Locked(_))));
+    {
+        let shared = new_shared();
+        let m = MemberSession::open_dir(&dir, shared.clone(), mcfg()).unwrap();
+        shared.on_welcome(Some(3)).unwrap();
+        feed(&m, &all[..3]);
+        assert_eq!(shared.high_water().map(|h| h.n), Some(2));
+        assert!(locked(MemberSession::open_dir_read_only(&dir, new_shared(), mcfg())), "照常打开期间只读打开要报 Locked");
+    }
+    let before = files();
+    let names: Vec<&str> = before.iter().map(|(n, _)| n.as_str()).collect();
+    assert!(names.contains(&FILE_ROSTER_HIGH), "{names:?}");
+
+    let shared = new_shared();
+    let ro = MemberSession::open_dir_read_only(&dir, shared.clone(), mcfg()).unwrap();
+    assert!(locked(MemberSession::open_dir(&dir, new_shared(), mcfg())), "只读打开期间照常打开要报 Locked");
+    shared.on_welcome(Some(6)).unwrap();
+    feed(&ro, &all);
+    assert_eq!(shared.roster_state(), RosterState::CaughtUp);
+    assert_eq!(shared.high_water().map(|h| h.n), Some(5), "内存里的高水位照常跟着名册走");
+    assert!(files() == before, "只读打开改了目录里的文件（{names:?}）");
+    drop(ro);
+
+    let mut r = Roster::new(g0.hash());
+    for e in &all[..2] {
+        r.apply(e.bytes()).unwrap();
+    }
+    let sub = r.new_add(&dev, Identity::generate("box-y").unwrap().member(Kind::Node), clk.now_ms()).unwrap();
+    let shared = new_shared();
+    let ro = MemberSession::open_dir_read_only(&dir, shared.clone(), mcfg()).unwrap();
+    shared.on_welcome(Some(3)).unwrap();
+    feed(&ro, &[all[0].clone(), all[1].clone(), sub]);
+    assert_eq!(shared.roster_state(), RosterState::Frozen, "高水位只核对也照样拦住第 2 条被换");
+    assert!(shared.frozen().is_some_and(|f| f.contains("本地记下的不一致")), "{:?}", shared.frozen());
+    assert!(files() == before, "冻结以后也不改文件（{names:?}）");
+}
+
 /// 6. 回归：① `Node`/`Web` 签 `SigRole::Member` 不能冻死 M1；② `upgrade_hold` 后停机不再应用旧组条目；
 ///    ③ 未来含 `SigRole::NewKey` 的未知 `op` 在未声明时忽略、已声明时冻结（防止新老分叉）。
 #[test]

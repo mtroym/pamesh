@@ -89,6 +89,29 @@ pamesh config validate
    pamesh hubs list
    ```
 
+   名册因为对端报的名册头而冻结时（冻结原因里有 `peer_check`），冻结的这台先别重启，重启会丢掉证据。用
+   `pamesh roster head <N>`（`N` 取冻结原因里的 `n=`）到别的 device 上看第 `N` 条的累积哈希，逐字比对。冻结原因里有 `reported=`
+   和 `local=` 的（对端报的和本端核对不上）：
+   - 先在报头的那台 device（`signer=`）上跑，`--dir` 指向这个身份的目录。输出等于 `reported=`，或者命令报名册已冻结、和本地
+     记下的不一致：是真分叉，不要重启。不等于 `reported=`：多半是它编了假名册头，还要照下一条再核对；
+   - 报头的那台用不了或者上一条不一致时，到别的可信 device 上跑，多比几台，只认输出里 `covered_by_prior_high_water` 为真的
+     （这次运行之前落盘的高水位已不低于 `N`）。跑完以后再用 `pamesh roster show` 看自己最近签的条目（比如吊销）在这些 device
+     上有没有生效（`roster show` 照常同步、会推进高水位，所以放在 `roster head` 之后）：都生效了、哈希也等于 `local=`，才按假名册头
+     重启；否则按真分叉处理，不要重启。
+
+   冻结原因里是「同一位置前后报了两个哈希（先 …，后 …）」的：同一台 device（`signer=`）对第 `N` 条报过两个不同的哈希（括号里
+   `via=…` 后面的两串），本端还没有第 `N` 条，没有 `local=` 可比。这只会是它被攻破了、或者 Hub 给它喂过两段历史，都很严重，
+   同样别重启：
+   - 先在报头的那台上跑。命令报名册已冻结、和本地记下的不一致：是真分叉，不要重启。输出等于其中一个、或者两个都不等于：单凭它
+     分不清是哪种，接着照下一条核对；跑不出哈希的按用不了算；
+   - 到别的可信 device 上跑，只认 `covered_by_prior_high_water` 为真的输出，跑完再用 `pamesh roster show` 看自己最近签的条目有没有
+     生效（同样放在 `roster head` 之后）。这些输出彼此一致、也和报头那台的一致（它用不了时不比），签的条目也都生效了，才先吊销
+     报头的那台、再重启；否则按真分叉处理，不要重启。
+
+   这条命令只读：照样从 Hub 同步名册，但落盘的高水位只核对、不推进，反复运行结论不变。它要拿身份目录的锁，守护进程开着同一个
+   目录时会报「已经有进程在用」，先停掉那台 device 上的守护进程再跑（默认布局里守护进程用 `<state_dir>/node`，不冲突）。详见
+   [specs/e2e.md](specs/e2e.md) §4.1「对端名册头检查点」。
+
 ---
 
 ### 4. 部署运行模式与服务单元
@@ -226,6 +249,40 @@ Under `<state_dir>` (default `$XDG_DATA_HOME/pamesh`, `~/.local/share/pamesh` on
    pamesh roster status
    pamesh hubs list
    ```
+
+   If the roster freezes because of a roster head a peer reported (the freeze reason contains `peer_check`), do not restart
+   the frozen machine: a restart throws the evidence away. Run `pamesh roster head <N>` (`N` is the `n=` from the freeze
+   reason) on other devices and compare the cumulative hash it prints character by character. If the freeze reason contains
+   `reported=` and `local=` (the peer's head did not match the local roster):
+   - first on the reporting device (`signer=`), with `--dir` pointing at that identity's directory. If the output equals
+     `reported=`, or the command fails because the roster froze on a mismatch with what it recorded locally, it is a real
+     fork: do not restart. If it differs from `reported=`, the reporter most likely made up a fake head; check further as
+     below;
+   - if the reporting device is unavailable or the step above did not match, run it on other trusted devices, compare
+     several, and only count outputs with `covered_by_prior_high_water` true (the persisted high-water mark was already at
+     least `N` before this run). Afterwards use `pamesh roster show` to check that the entries you signed recently (for
+     example a revocation) took effect on those devices (`roster show` syncs normally and advances the high-water mark, so
+     run it after `roster head`). Restart as for a fake head only if they all took effect and the hashes equal `local=`;
+     otherwise treat it as a real fork and do not restart.
+
+   If the freeze reason instead says `同一位置前后报了两个哈希（先 …，后 …）` (the same device reported two different hashes
+   for the same position), the device `signer=` reported two hashes for entry `N` (the two strings after `via=…` in the
+   parentheses), and the local roster has no entry `N` yet, so there is no `local=` to compare with. This only happens if
+   that device was compromised or the Hub fed it two histories; both are serious, so do not restart here either:
+   - first run it on the reporting device. If the command fails because the roster froze on a mismatch with what it
+     recorded locally, it is a real fork: do not restart. If the output equals one of the two hashes, or neither, that
+     alone cannot tell which case it is; continue as below. If it cannot print a hash, count the device as unavailable;
+   - run it on other trusted devices, only count outputs with `covered_by_prior_high_water` true, and afterwards use
+     `pamesh roster show` to check that the entries you signed recently took effect (again after `roster head`). Only if
+     those outputs agree with each other and with the reporting device's output (skip that comparison if it is
+     unavailable), and your signed entries all took effect, revoke the reporting device first and then restart; otherwise
+     treat it as a real fork and do not restart.
+
+   The command is read-only: it still syncs the roster from the Hub, but the persisted high-water mark is only checked,
+   never advanced, so running it again gives the same verdict. It takes the identity directory's lock, so if a daemon has
+   the same directory open it fails with `<dir> 已经有进程在用` (the directory is in use by another process); stop the daemon
+   on that device first (in the default layout the daemon uses `<state_dir>/node`, so they do not clash). See
+   [specs/e2e.md](specs/e2e.md) §4.1, "peer roster head checkpoints".
 
 ---
 

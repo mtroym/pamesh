@@ -21,7 +21,7 @@ use crate::mgmt::fs_io::{
     CliIo, emit_or_write_recovery_key, load_identity_strict, precheck_recovery_out_path, read_pinned_genesis, read_recovery_secret,
     sanitize_display, verify_existing_dir_permissions, write_file_0600_atomic,
 };
-use crate::mgmt::hub_io::{find_member_in_roster, open_member_allow_unsettled, open_synced_member, publish_and_wait_proposal};
+use crate::mgmt::hub_io::{DirAccess, find_member_in_roster, open_member_allow_unsettled, open_synced_member, publish_and_wait_proposal};
 use crate::mgmt::meta::{load_meta, resolve_roster_conv};
 
 /// 只读名册快照（供 `roster show --json` 与 `roster export` 复用，绝不含私钥、恢复密钥或令牌）。
@@ -383,6 +383,7 @@ pub async fn run_roster_status(common: &CommonOpts, args: RosterStatusArgs, io: 
     let timeout = common.timeout_duration()?;
     let (shared, member, hub, state) = open_member_allow_unsettled(
         &dir,
+        DirAccess::ReadWrite,
         &rconv,
         meta.as_ref(),
         cfg.as_ref(),

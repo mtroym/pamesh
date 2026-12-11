@@ -9,6 +9,9 @@
 //!
 //! 中间任何一层没把 `handshake_hold` 交上去（比如写成 `false`；trait 里没有默认实现），新建就会被放行。`resume` 的 10 分钟上限要暂停 tokio 钟、
 //! 断路由，这里不做，见 `pa-link` 的 `roster_limit` 用例。
+//!
+//! 到达按哈希核对（`docs/specs/e2e.md` §4.1「对端名册头检查点」）：Hub 在被扣的位置换一条别的合法条目，共享名册按分叉冻结，
+//! 这一层不用改也接得上（`state()` 报 `Frozen`，已有会话拆掉、新开一律拒）。
 #![allow(clippy::unwrap_used)]
 
 use std::sync::Arc;
@@ -23,13 +26,15 @@ use pa_gate::{
 use pa_proto::id::{Fpr, Kind, NetGenesis, RosterState};
 
 /// 一个网：device `dev-hold` 建网，依次加 node-1、node-2、node-3（`entries` 共 4 条，`claim` 是 4 条的名册头），共享名册用
-/// 可拨的假墙钟。`ids` 是 dev-hold、node-1、node-2 的私钥，[`start`] 时交给 gate。
+/// 可拨的假墙钟。`ids` 是 dev-hold、node-1、node-2 的私钥，[`start`] 时交给 gate。`sub` 是 dev-hold 在第 3 条（加 node-3 的位置）
+/// 签的另一条（加 node-4）：签名合法，和 `entries[3]` 不同。
 struct Net {
     ids: Vec<Identity>,
     fprs: Vec<Fpr>,
     genesis: NetGenesis,
     entries: Vec<Entry>,
     claim: pa_e2e::Head,
+    sub: Entry,
     skew: Arc<AtomicU64>,
     shared: Arc<SharedRoster>,
 }
@@ -43,18 +48,24 @@ fn net() -> Net {
     wire.apply(g0.bytes()).unwrap();
     let mut entries = vec![g0];
     let n3 = Identity::generate("node-3").unwrap();
+    let mut sub = None;
     for (i, id) in [&ids[1], &ids[2], &n3].into_iter().enumerate() {
+        if i == 2 {
+            let n4 = Identity::generate("node-4").unwrap();
+            sub = Some(wire.new_add(&ids[0], n4.member(Kind::Node), 1_732_800_000_009).unwrap());
+        }
         let e = wire.new_add(&ids[0], id.member(Kind::Node), 1_732_800_000_001 + i as i64).unwrap();
         wire.apply(e.bytes()).unwrap();
         entries.push(e);
     }
     let claim = wire.head().unwrap();
+    let sub = sub.unwrap();
     let fprs = ids.iter().map(Identity::fpr).collect();
     let skew = Arc::new(AtomicU64::new(0));
     let sk = skew.clone();
     let clock: pa_e2e::Clock = Arc::new(move || SystemTime::now() + Duration::from_secs(sk.load(Ordering::SeqCst)));
     let shared = Arc::new(SharedRoster::new(genesis, SharedRosterConfig { clock, ..SharedRosterConfig::default() }).unwrap());
-    Net { ids, fprs, genesis, entries, claim, skew, shared }
+    Net { ids, fprs, genesis, entries, claim, sub, skew, shared }
 }
 
 /// 名册会话第 from+1 到第 to 条（seq 从 1 起）。
@@ -198,4 +209,43 @@ async fn offline_bogus_head_gates_like_connected_fake_head() {
         gate.close().await;
     }
     assert_eq!(rows[0], rows[1]);
+}
+
+/// device 报了更新的名册头（含 node-3 那一条），Hub 扣着、等满放弃，已有会话照常；Hub 在那个位置换一条别的签名合法的条目
+/// （加 node-4）送来：共享名册按分叉冻结，已有会话被拆（`frozen`），往哪个节点新开都拒（`GateError::RosterStale`）。只按条数算
+/// 到达的话，这一条一到就解除拦握手、新建放行，被扣的那一条其实没到。
+#[tokio::test]
+async fn substituted_entry_freezes_and_tears_down_sessions() {
+    let mut net = net();
+    let shared = net.shared.clone();
+    feed(&shared, &net.entries, 0, 3);
+    shared.on_welcome(Some(3)).unwrap();
+    let (gate, dev_fpr, nodes) = start(&mut net);
+    let ch1 = gate.open(&dev_fpr, "node-1", &SVC_TASK_DISPATCH, b"").await.unwrap();
+
+    assert_eq!(shared.note_peer_head(&dev_fpr, net.claim).unwrap(), Some(pa_e2e::HeadStatus::Ahead));
+    net.skew.store(pa_e2e::ROSTER_WAIT.as_secs() + 1, Ordering::SeqCst);
+    assert_eq!(shared.roster_state(), RosterState::CaughtUp, "放弃");
+    assert!(shared.handshake_hold());
+
+    let sub = net.sub.clone();
+    feed(&shared, &[net.entries[..3].to_vec(), vec![sub]].concat(), 3, 4);
+    assert_eq!(shared.roster_state(), RosterState::Frozen, "换进来的条目按分叉冻结");
+    assert!(shared.frozen().is_some_and(|f| f.contains("peer_check")), "{:?}", shared.frozen());
+    gate.trigger_recheck();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !ch1.is_closed() {
+        assert!(tokio::time::Instant::now() < deadline, "冻结以后已有会话没拆");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // 三个身份挂在同一份共享名册上，两端同时冻结：本端网关重判拆（`frozen`）和对端 Link 拆会话（`peer_reset`）谁先到都行
+    let why = ch1.close_reason();
+    assert!(matches!(why.as_deref(), Some("frozen" | "peer_reset")), "{why:?}");
+    for node in ["node-1", "node-2"] {
+        let err = gate.open(&dev_fpr, node, &SVC_TASK_DISPATCH, b"").await.err();
+        assert!(matches!(err, Some(GateError::RosterStale)), "冻结以后往 {node} 新开: {err:?}");
+    }
+
+    drop((ch1, nodes));
+    gate.close().await;
 }

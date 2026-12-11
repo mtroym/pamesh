@@ -722,13 +722,48 @@ pub fn create_first_device(dir: &Path, cid: &str, now_ms: i64) -> Result<(Identi
 pub(crate) fn open_dir(dir: &Path) -> Result<(Identity, State, DirStore), StoreError> {
     let lock = lock_dir(dir)?;
     clean_tmp(dir)?;
+    let (id, st) = load_member(dir)?;
+    Ok((id, st, DirStore { dir: dir.to_owned(), _lock: lock, dir_sync_unsupported_logged: false, pending_warn: None }))
+}
+
+/// 读身份和状态（调用方已持目录锁）。
+fn load_member(dir: &Path) -> Result<(Identity, State), StoreError> {
     let id = load_identity(&identity_path(dir))?;
     let b = read_opt(&dir.join(FILE_STATE))?.ok_or_else(|| StoreError::StateLost(dir.to_owned()))?;
     let st = State::from_bytes(&b).map_err(StoreError::StateFormat)?;
     if st.cid != id.cid() {
         return Err(StoreError::StateFormat(format!("状态是 {:?} 的，身份是 {:?}", st.cid, id.cid())));
     }
-    Ok((id, st, DirStore { dir: dir.to_owned(), _lock: lock, dir_sync_unsupported_logged: false, pending_warn: None }))
+    Ok((id, st))
+}
+
+fn load_high(hw_file: &HighWaterFile) -> Result<Option<Head>, StoreError> {
+    hw_file.load().map_err(|e| match e.kind() {
+        io::ErrorKind::InvalidData => StoreError::StateFormat(e.to_string()),
+        _ => StoreError::Io(e),
+    })
+}
+
+/// 只读打开的成员目录拿着的状态存储：持目录锁，写状态一律报错。处理名册消息不写 `state.json`；要写它的是收信封和发信，
+/// 只读打开时按落盘失败处理（信封稍后重来、不交付，发信报错），不会悄悄丢掉改动。
+pub(crate) struct ReadOnlyStore {
+    _lock: File,
+}
+
+impl StateStore for ReadOnlyStore {
+    fn save(&mut self, _state: &[u8]) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::PermissionDenied, "成员目录是只读打开的，不写 state.json"))
+    }
+}
+
+/// 只读打开成员目录：照样拿目录锁（同一身份同时只能一个进程：守护进程开着这个目录时报 [`StoreError::Locked`]），读身份、
+/// 状态和 `roster_high.json`，但不改目录里的任何文件（锁文件不在时照常建一个空的）：不清临时文件，旧版
+/// `state.json.roster_acc` 不迁移（留在返回的状态里，由调用方只核对不落盘）。
+pub(crate) fn open_dir_read_only(dir: &Path) -> Result<(Identity, State, ReadOnlyStore, Option<Head>), StoreError> {
+    let lock = lock_dir(dir)?;
+    let (id, st) = load_member(dir)?;
+    let hw = load_high(&HighWaterFile::new(dir.join(FILE_ROSTER_HIGH), st.genesis))?;
+    Ok((id, st, ReadOnlyStore { _lock: lock }, hw))
 }
 
 /// 打开成员目录并完成物理分文件迁移（`state.json` 归 `MemberSession`，`roster_high.json` 归 `SharedRoster`）：
@@ -736,10 +771,7 @@ pub(crate) fn open_dir(dir: &Path) -> Result<(Identity, State, DirStore), StoreE
 pub(crate) fn open_dir_split(dir: &Path) -> Result<(Identity, State, DirStore, Option<Head>, HighWaterFile), StoreError> {
     let (id, mut st, mut store) = open_dir(dir)?;
     let hw_file = HighWaterFile::new(dir.join(FILE_ROSTER_HIGH), st.genesis);
-    let file_hw = hw_file.load().map_err(|e| match e.kind() {
-        io::ErrorKind::InvalidData => StoreError::StateFormat(e.to_string()),
-        _ => StoreError::Io(e),
-    })?;
+    let file_hw = load_high(&hw_file)?;
     let effective_hw = match (st.high.take(), file_hw) {
         (Some(legacy), None) => {
             if let Some(g) = st.genesis {

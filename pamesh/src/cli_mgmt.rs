@@ -242,6 +242,9 @@ pub enum RosterCmd {
     Revoke(RosterRevokeArgs),
     /// 查看当前 RosterState（CaughtUp/Behind/HomeUnreachable/Frozen）与目录权限健康
     Status(RosterStatusArgs),
+    /// 输出名册第 N 条的完整累积哈希和落盘的高水位（核对冻结证据用）。只读：同步名册但不推进落盘的高水位；
+    /// 要拿目录锁，守护进程开着同一个身份目录时先停掉它
+    Head(RosterHeadArgs),
 }
 
 #[derive(Clone, Debug, Args)]
@@ -262,6 +265,12 @@ pub struct RosterStatusArgs {
     /// 离线检查本地状态目录与高水位，不连接 Hub（如实报告 HomeUnreachable）
     #[arg(long)]
     pub offline: bool,
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct RosterHeadArgs {
+    /// 名册位置（从 0 数，第 0 条是创世），即冻结证据里的 `n=`
+    pub n: u32,
 }
 
 /// `pamesh recover` 子命令。

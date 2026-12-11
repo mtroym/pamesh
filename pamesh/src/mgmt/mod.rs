@@ -3,6 +3,7 @@
 mod cmd_init_pair;
 mod cmd_par2;
 mod cmd_roster;
+mod cmd_roster_head;
 pub mod cmd_upgrade;
 pub mod fs_io;
 pub mod hub_io;
@@ -35,6 +36,7 @@ pub async fn run_with_io(cli: Cli, io: &mut CliIo<'_>) -> PameshResult<()> {
             RosterCmd::Export(args) => Box::pin(cmd_roster::run_roster_export(&c, args, io)).await,
             RosterCmd::Revoke(args) => Box::pin(cmd_roster::run_roster_revoke(&c, args, io)).await,
             RosterCmd::Status(args) => Box::pin(cmd_roster::run_roster_status(&c, args, io)).await,
+            RosterCmd::Head(args) => Box::pin(cmd_roster_head::run_roster_head(&c, args, io)).await,
         },
         Cmd::Revoke(args) => Box::pin(cmd_roster::run_roster_revoke(&c, args, io)).await,
         Cmd::Recover { cmd } => match cmd {

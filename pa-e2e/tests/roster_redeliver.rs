@@ -486,10 +486,12 @@ fn redelivered_true_head_is_not_rerecorded_but_new_envelope_is() {
     }
 }
 
-/// 只压记账：同一封信重投时分叉核对照常做。mac 的信带着第 `本端 + 17` 条的假哈希，第一次超出窗口被封顶；名册长过那一位以后
-/// 重投，核对出分叉、冻结（PAR2 第一次在断开时投，否则按离谱拒收）。PAR1、PAR2。
+/// 只压记账，检查点照记。mac 的信带着第 `本端 + 17` 条的假哈希，第一次超出窗口被封顶（PAR2 第一次在断开时投，否则按
+/// 离谱拒收），检查点照记：名册长到 `本端 + 17` 条时按条数解除，第 `本端 + 17` 条生效的那一刻核对出分叉、冻结，不用等 Hub
+/// 重投；冻结以后再投，在第 0 步就稍后重试，走不到第 6 步。重投时第 6 步的核对见 [`redelivered_envelope_still_checked_for_fork`]。
+/// PAR1、PAR2。
 #[test]
-fn redelivered_envelope_still_checked_for_fork() {
+fn far_envelope_checkpoint_freezes_on_arrival() {
     for par2 in [false, true] {
         let mut net = Net::with_format(par2);
         let local = net.entries.len();
@@ -510,10 +512,56 @@ fn redelivered_envelope_still_checked_for_fork() {
         }
         assert_eq!((snap(&shared), log.behinds()), (BEHIND, 1), "{fmt}");
         net.clk.advance(WAIT);
-        grow_after(&shared, &net.entries, junk, local, local + 18);
-        assert_eq!(snap(&shared), OPEN, "{fmt}");
-        assert_eq!(node.handle(&inc(&conv, 2, "mac", &env)), Handled::Retry, "{fmt}");
+        grow_after(&shared, &net.entries, junk, local, local + 17);
+        assert_eq!(snap(&shared), OPEN, "{fmt}：封顶处按条数解除");
+        grow_after(&shared, &net.entries, junk, local + 17, local + 18);
+        assert_eq!(shared.roster_state(), RosterState::Frozen, "{fmt}：长到报的位置，同一位置哈希不同就冻结");
+        assert!(shared.frozen().is_some_and(|f| f.contains("peer_check")), "{fmt}：{:?}", shared.frozen());
+        assert_eq!(node.handle(&inc(&conv, 2, "mac", &env)), Handled::Retry, "{fmt}：冻结以后再投");
+        assert_eq!(shared.roster_state(), RosterState::Frozen, "{fmt}");
+    }
+}
+
+/// 只压记账：同一封信重投时，第 6 步按位置的分叉核对（`check_head` 判 `Forked`）照常做，这一道不靠检查点。mac 的信带着第
+/// `本端 + 30` 条的假哈希，第一次处理时超出窗口被封顶、记下检查点（PAR2 在断开时投，否则按离谱拒收）；随后 mac 经 Link 握手
+/// 报了 20 个位置更低的真名册头，名额满了只留位置低的，这封信的检查点被挤掉。名册长过第 `本端 + 30` 条也不冻结（没有检查点
+/// 对得上），Hub 再投这封信时第 6 步核对出分叉、冻结，冻结原因是信封那一路的，不是 `peer_check`。PAR1、PAR2。
+///
+/// 这封信在远信表里记着，重投时的去重要是挪到 `check_head` 之前（表里有就直接按处理过返回），这里就不冻结了；上一个用例
+/// 照样过（检查点先冻结），挡不住这种改法。
+#[test]
+fn redelivered_envelope_still_checked_for_fork() {
+    for par2 in [false, true] {
+        let mut net = Net::with_format(par2);
+        let local = net.entries.len();
+        net.grow(32);
+        let fmt = net.fmt();
+        let junk = if par2 { 0 } else { 30 };
+        let (shared, log) = with_junk(&net, local, junk);
+        let (node, _) = net.node(&shared);
+        let conv = net.node_conv();
+        let fake = Head { n: local as u32 + 30, h: [7; 32] };
+        let env = net.sealed(1, fake);
+        // PAR1 要先投信：握手一报更新的名册头，本端就落后，信在第 0 步回 `Retry`、走不到第 6 步
+        if par2 {
+            down(&shared, 1);
+        }
+        assert_eq!(node.handle(&inc(&conv, 1, "mac", &env)), Handled::Retry, "{fmt}");
+        // PAR2 断开时报：重连以后 Hub 报的是本端条数，本端 + 16 及以上的按离谱不理
+        for k in 1..=20 {
+            assert_eq!(shared.note_peer_head(&net.dev.fpr(), net.head_at(local + k)).unwrap(), Some(HeadStatus::Ahead), "{fmt}：第 {k} 个");
+        }
+        if par2 {
+            up(&shared, 2, local as i64);
+        }
+        assert_eq!((snap(&shared), log.behinds()), (BEHIND, 1), "{fmt}");
+        net.clk.advance(WAIT);
+        grow_after(&shared, &net.entries, junk, local, local + 31);
+        assert_eq!(snap(&shared), OPEN, "{fmt}：检查点被挤掉了，长过假名册头的位置也不冻结");
+        assert_eq!(node.handle(&inc(&conv, 2, "mac", &env)), Handled::Retry, "{fmt}：重投，第 6 步判分叉");
         assert_eq!(shared.roster_state(), RosterState::Frozen, "{fmt}：重投时照常核对，同一位置哈希不同就冻结");
+        let why = shared.frozen().unwrap();
+        assert!(why.contains("conv=") && !why.contains("peer_check"), "{fmt}：冻结来自第 6 步，不是检查点：{why}");
     }
 }
 

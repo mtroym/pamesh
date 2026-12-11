@@ -109,8 +109,11 @@ async fn newer_head_over_link() {
     let mut rx = roster.changes();
     rx.borrow_and_update();
     let head = roster.head();
-    let newer = RosterHead { n: head.n + 1, acc: [9; 32] };
-    roster.note_newer_head(&fpr(&ib), newer);
+    // device 报的是真名册头（下一条加 node-c），node 报的同一位置是编的哈希：不理，名册长到那里也不核对
+    let ic = Identity::generate("node-c").unwrap();
+    let e = r.add(ic.member(EKind::Node));
+    let newer = head_after(head, &e);
+    roster.note_newer_head(&fpr(&ib), RosterHead { n: newer.n, acc: [9; 32] });
     assert_eq!(roster.state(), RosterState::CaughtUp, "node 报的不理");
     roster.note_newer_head(&fpr(&dev2), RosterHead { n: head.n + 1 + 16, acc: [9; 32] });
     assert_eq!(roster.state(), RosterState::CaughtUp, "编的不理（Hub 上一共 {} 条）", head.n + 1);
@@ -118,8 +121,6 @@ async fn newer_head_over_link() {
     roster.note_newer_head(&fpr(&dev2), newer);
     assert_eq!(roster.state(), RosterState::Behind, "device 报的更新的名册头：落后");
     assert!(bumped(&mut rx));
-    let ic = Identity::generate("node-c").unwrap();
-    let e = r.add(ic.member(EKind::Node));
     roster.handle(&roster_msg(i64::from(head.n) + 2, e.bytes()));
     roster.on_welcome_seq(Some(i64::from(head.n) + 2));
     assert_eq!(roster.state(), RosterState::CaughtUp);
@@ -260,7 +261,10 @@ async fn link_newer_head_holds_session() {
     let (shared, member, ev) = session_ev(&r, clone_id(&me), &clock);
     let roster = E2eRoster::from_shared(shared.clone()).unwrap();
     feed_local(&roster, &r);
-    let newer = RosterHead { n: roster.head().n + 1, acc: [9; 32] };
+    // device 报的是真名册头：下一条（加 node-c）先造好，Hub 一直扣着
+    let c = Identity::generate("node-c").unwrap();
+    let e = r.add(c.member(EKind::Node));
+    let newer = head_after(roster.head(), &e);
     roster.note_newer_head(&Fpr(r.dev.fpr().0), newer);
     assert_eq!(roster.state(), RosterState::Behind, "Link 落后");
     assert!(!member.status().unwrap().caught_up, "MemberSession 也落后");
@@ -288,8 +292,6 @@ async fn link_newer_head_holds_session() {
     // 名册真的长到报的那一条：不再拦握手、确认（Link 当场收到通知）
     let mut rx = roster.changes();
     rx.borrow_and_update();
-    let c = Identity::generate("node-c").unwrap();
-    let e = r.add(c.member(EKind::Node));
     let n = r.entries.len() as i64;
     assert_eq!(roster.handle(&roster_msg(n, e.bytes())), pa_e2e::Handled::Consumed);
     roster.on_welcome_seq(Some(n));

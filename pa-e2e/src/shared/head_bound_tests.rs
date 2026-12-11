@@ -6,8 +6,7 @@
 //!    握手一直不放行（不是「`CaughtUp` 且不拦握手」），`max(ahead_n, withheld_n)` 不低于它。信封入口的「报来那一刻」是这封信
 //!    第一次被处理的那一刻；第一次处理时在窗口外、没记账的信（水位挡下的拿不准、表满没进表或被丢掉的），
 //!    落进窗口以后再投也照常记，同样受保护（计数 `late_inside`：「水位挡下」是模型按规范推的，「表满
-//!    没进表或被丢掉」是读实现的表判断的）。只按条数算：Hub 在被扣的位置换一条别的合法条目就能解除，是已知限制
-//!    「到达只按条数判」；这个模型里条目只按真名册增长，搜不到它；
+//!    没进表或被丢掉」是读实现的表判断的）。名册长到它以后，第 n 条的累积哈希要和报的一样（按哈希真的到了），否则必须冻结；
 //! 2. **离谱名册头的代价有上界**（按每次报头计；同一封信只按第一次处理记）：
 //!    - 再报不重新等：同一个位置上一次报来时的本端条数和现在一样、其后放弃过，再报不发 `RosterBehind`；
 //!    - **一封信只记一段**（性质 1）：同一封信（签名者、`ctr`、名册头都一样）不管投多少次、什么时候投，它的投递合起来最多
@@ -21,10 +20,17 @@
 //! 4. **不误报放弃**：`RosterWithheld` 要的条数一定比本端已应用的条数多；
 //! 5. **计时起点**：从 `ahead_n` 由 0 变正起，没有断线、重连、只有 `Up`，一直连着并 welcome 着的，超过
 //!    `ROSTER_WAIT` 以后 `ahead_n` 必须是 0（放弃了或者满足了）；
-//! 6. 不冻结（报的都是真名册的哈希或永远到不了的位置；冻结了上面的断言会空过）。
+//! 6. **冻结与否和模型算的一样**（`docs/specs/e2e.md` §4.1「对端名册头检查点」）：mac 报的、实现判为比本端新的名册头（握手
+//!    入口 `note_peer_head`、信封第 6 步 `envelope_head` 回 `Ahead` 的）都是检查点；本端名册长过某个检查点的位置、那一位的累积
+//!    哈希和报的不一样，或者报来时就判了分叉，必须冻结，否则必须不冻结。没换过条目的序列报的都是真名册的哈希（或者永远到不了
+//!    的位置），一直不冻结。冻结以后其余断言不再做（冻结拒一切，不变量没有意义）。
 //!
 //! 序列走完再收尾：清掉存着的 welcome，Hub 老实重连（welcome 报本端条数）、重放完、等满 `ROSTER_WAIT`（要等的都放弃），
-//! 这时仍要守 1；再让名册长 `HEAD_SLACK` 条，必须放行、确认。
+//! 这时仍要守 1；再让名册长 `HEAD_SLACK` 条，必须放行、确认（换过条目、长过了检查点的，按 6 必须冻结）。
+//!
+//! 换条目（[`Ev::Sub`]，[`SUB`] 组和带它的随机序列）：Hub 在本端当前位置送替换分支的一条（mac 签的别的加节点，签名合法），此后
+//! 名册只沿替换分支长、重放也重放替换分支；mac 仍按真名册报头。名册变长（注入和逐条喂）都经过 `on_roster` 的共用收尾
+//! [`SharedInner::after_apply`]，核对检查点就在那里。
 //!
 //! 事件（28 种）：断线；重连带 welcome（报 0 条、本端条数、本端 + 20）；只有 `Up`；别的会话存着的 welcome（本端 + 20，那段
 //! 会话一直不 `Up`）；`CursorAhead`；重放（补完 / 只到前 2 条）；mac 经握手入口报名册头（`n` = 本端、本端 + 15、本端 + 16、
@@ -41,10 +47,10 @@
 //! 序列才看得出来（空表时最短 `[Down, Env(1000), Old(15)]`、`[Down, Env(1000), Wel0, Old(0)]`）。
 //!
 //! 重放、名册变长、不生效的消息都不逐条验签（调试构建每条约 10 ms，枚举跑不完），换成克隆预先验过的前缀名册，其余照 `on_roster`
-//! 的影子分支、正常分支做；[`injected_replay_matches_real_feed`] 拿真条目逐条喂，核对过两者每一步一样。
+//! 的影子分支做、正常分支直接调它的收尾；[`injected_replay_matches_real_feed`] 拿真条目逐条喂（含换条目），核对过两者每一步一样。
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use super::HEAD_SLACK;
@@ -53,7 +59,7 @@ use super::link::HubLinkEvent;
 use crate::keys::{Fpr, RosterState};
 use crate::roster::{Head, HeadStatus};
 use crate::session_types::{Clock, DEFAULT_ROSTER_CONV, Event, Incoming, ROSTER_WAIT};
-use crate::{Entry, Identity, Kind, RecoveryKey, Roster};
+use crate::{Entry, Identity, Kind, Member, RecoveryKey, Roster};
 
 /// 存着的 welcome 用的会话号：比枚举里会 `Up` 的会话号都大，一直存着，直到收尾时 `Down` 掉。
 const STORED: u64 = 1000;
@@ -69,12 +75,44 @@ const RANDOM: usize = 30_000;
 const RANDOM_THREADS: u64 = 4;
 
 /// 真名册：创世（device `mac`）加若干节点，`prefix[k]` 是前 k 条的名册（都预先验过）。`junk` 是别的网的创世，送进来一定
-/// 不生效（`RosterSkip`）。
+/// 不生效（`RosterSkip`）。`subs[k]` 是在第 k 条换条目的替换分支，用到才签（[`Truth::branch`]）。
 struct Truth {
     mac: Fpr,
+    mac_id: Identity,
+    /// `members[i]`：真名册第 i 条加的节点（`members[0]` 不用）。
+    members: Vec<Member>,
     entries: Vec<Entry>,
     prefix: Vec<Roster>,
     junk: Entry,
+    subs: Vec<OnceLock<Branch>>,
+}
+
+/// 替换分支从换的位置起最多几条：序列最长 12 个事件，换完最多再长 11 条，收尾再长 `HEAD_SLACK` 条。
+const SUB_SPAN: usize = 30;
+
+/// 在第 k 条换条目的替换分支：真名册前 k 条，接一条 mac 签的别的加节点（和真名册第 k 条不同），再按真名册的顺序加后面的
+/// 节点（前面换了，累积哈希都不同）。`entries[j]` 是第 k + j 条，`prefix[j]` 是前 k + j + 1 条的名册（都预先验过）。
+struct Branch {
+    entries: Vec<Entry>,
+    prefix: Vec<Roster>,
+}
+
+impl Truth {
+    fn branch(&self, k: usize) -> &Branch {
+        self.subs[k].get_or_init(|| {
+            let mut r = self.prefix[k].clone();
+            let end = self.entries.len().min(k + SUB_SPAN);
+            let (mut entries, mut prefix) = (Vec::new(), Vec::new());
+            for i in k..end {
+                let m = if i == k { Identity::generate(&format!("sub-{k}")).unwrap().member(Kind::Node) } else { self.members[i].clone() };
+                let e = r.new_add(&self.mac_id, m, 1_796_000_000_000).unwrap();
+                r.apply(e.bytes()).unwrap();
+                entries.push(e);
+                prefix.push(r.clone());
+            }
+            Branch { entries, prefix }
+        })
+    }
 }
 
 fn truth(len: usize) -> Truth {
@@ -85,16 +123,19 @@ fn truth(len: usize) -> Truth {
     r.apply(g0.bytes()).unwrap();
     prefix.push(r.clone());
     let mut entries = vec![g0];
+    let mut members = vec![mac.member(Kind::Device)];
     while entries.len() < len {
-        let id = Identity::generate(&format!("node-{}", entries.len())).unwrap();
-        let e = r.new_add(&mac, id.member(Kind::Node), 1_796_000_000_000).unwrap();
+        let m = Identity::generate(&format!("node-{}", entries.len())).unwrap().member(Kind::Node);
+        let e = r.new_add(&mac, m.clone(), 1_796_000_000_000).unwrap();
         r.apply(e.bytes()).unwrap();
         entries.push(e);
+        members.push(m);
         prefix.push(r.clone());
     }
     let other = Identity::generate("mac").unwrap();
     let junk = Entry::genesis(&other, &RecoveryKey::generate(), 1_796_000_000_000);
-    Truth { mac: mac.fpr(), entries, prefix, junk }
+    let subs = (0..len).map(|_| OnceLock::new()).collect();
+    Truth { mac: mac.fpr(), mac_id: mac, members, entries, prefix, junk, subs }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +174,8 @@ enum Ev {
     Redeliver,
     /// Hub 重投第 `i` 封信（从 0 数，重投任意一封之前的信）。
     ReAt(usize),
+    /// Hub 在本端当前位置送替换分支的一条（不在影子重放时；一个序列只换一次），此后名册只沿替换分支长。
+    Sub,
 }
 
 /// 第 2、3 轮的 18 种事件：本端 [`LENS`] 条上，长度不超过 4 的序列全部穷举。
@@ -179,6 +222,15 @@ const MULTI_MAX: u32 = 4;
 /// [`MULTI`] 穷举的（本端条数，表的起点）：本端 17 条三种起点都穷举；本端 1 条只穷举空表（限两核的耗时，见碎片）。
 const MULTI_JOBS: [(usize, Prefill); 4] = [(1, Prefill::Empty), (17, Prefill::Empty), (17, Prefill::FullLow), (17, Prefill::FullHigh)];
 
+/// 换条目的专项：这 10 种事件在 [`SUB_JOBS`] 上把长度不超过 4 的序列全部穷举。`Head(0)`、`Head(1)`、`Env(1)` 报的位置在换的位置
+/// 上、之后（`[Head(1), Sub, Grow]` 是「在报头位置之前换」），`Sub` 之后再报（报的是真名册，名册在替换分支上），`Again` 再报
+/// 已经长过的位置（判分叉），`Wel0`、`Replay` 重放替换分支。
+const SUB: [Ev; 10] = [Ev::Head(0), Ev::Head(1), Ev::Env(1), Ev::Again, Ev::Sub, Ev::Grow, Ev::Wait, Ev::Down, Ev::Wel0, Ev::Replay];
+/// [`SUB`] 穷举的（本端条数，有无高水位）。
+const SUB_JOBS: [(usize, bool); 3] = [(1, false), (17, false), (17, true)];
+/// 带 [`Ev::Sub`] 的随机序列条数（[`ALL_SUB`]，本端 1–20 条，一个线程）。
+const RANDOM_SUB: usize = 4_000;
+
 /// 按签名者记的表在序列开始时的样子。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Prefill {
@@ -223,6 +275,19 @@ const ALL: [Ev; 28] = [
     Ev::ReAt(1),
 ];
 
+/// 带换条目的随机序列用的 31 种事件：[`ALL`] 加 `Sub`、`Head(1)`、`Env(1)`。
+const ALL_SUB: [Ev; 31] = {
+    let mut a = [Ev::Sub; 31];
+    let mut i = 0;
+    while i < ALL.len() {
+        a[i] = ALL[i];
+        i += 1;
+    }
+    a[28] = Ev::Head(1);
+    a[29] = Ev::Env(1);
+    a
+};
+
 /// 断言真的断言到了的次数（防空过）。
 #[derive(Clone, Copy, Default, Debug)]
 struct Stats {
@@ -246,6 +311,12 @@ struct Stats {
     late_inside: u64,
     /// 计时起点：从记下起一直连着、超过 `ROSTER_WAIT`。
     timed: u64,
+    /// 换过条目的序列。
+    subbed: u64,
+    /// 不变量 6：检查点核对出来冻结（不算报来时就判分叉的）。
+    check_frozen: u64,
+    /// 换过条目、到收尾也没有检查点管得到、照常放行的序列（Hub 换的位置没人报过头）。
+    sub_open: u64,
 }
 
 impl Stats {
@@ -262,6 +333,9 @@ impl Stats {
             reordered: self.reordered + o.reordered,
             late_inside: self.late_inside + o.late_inside,
             timed: self.timed + o.timed,
+            subbed: self.subbed + o.subbed,
+            check_frozen: self.check_frozen + o.check_frozen,
+            sub_open: self.sub_open + o.sub_open,
         }
     }
 }
@@ -288,6 +362,14 @@ struct Run<'a> {
     real: bool,
     /// 报过的受不变量 1 保护的名册头里最高的声称条数（`n + 1`），没有为 0。
     protected: u64,
+    /// 声称 `protected` 条的那个名册头。
+    protected_head: Option<Head>,
+    /// 换条目的位置（[`Ev::Sub`]），没换过为 `None`。
+    sub: Option<usize>,
+    /// 实现记下的检查点（mac 报的、判为比本端新的名册头），模型自己记。
+    checks: Vec<Head>,
+    /// 报来时就判了分叉（`note_peer_head` 回 `Forked`、信封第 6 步回 `Forked`）。
+    forked: bool,
     withheld: u64,
     last: Option<Head>,
     /// 记下了（`Ahead`）、还没放弃的报头：（位置，报来那一刻本端条数）。
@@ -335,6 +417,10 @@ impl<'a> Run<'a> {
             next: 1,
             real,
             protected: 0,
+            protected_head: None,
+            sub: None,
+            checks: Vec::new(),
+            forked: false,
             withheld: 0,
             last: None,
             pending: Vec::new(),
@@ -436,6 +522,40 @@ impl<'a> Run<'a> {
         self.s.roster.len() as usize
     }
 
+    /// 本端这条分支（换过条目的是替换分支）前 `k` 条的名册（预先验过）。
+    fn pre(&self, k: usize) -> Roster {
+        match self.sub {
+            Some(f) if k > f => self.t.branch(f).prefix[k - f - 1].clone(),
+            _ => self.t.prefix[k].clone(),
+        }
+    }
+
+    /// 本端这条分支最多能长到几条。
+    fn max_len(&self) -> usize {
+        match self.sub {
+            Some(f) => f + self.t.branch(f).entries.len(),
+            None => self.t.entries.len(),
+        }
+    }
+
+    /// 本端这条分支第 `n` 条的累积哈希（模型自己算，不读实现的名册）；本端还没长到为 `None`。
+    fn local_acc(&self, n: u32) -> Option<[u8; 32]> {
+        let n = n as usize;
+        if n >= self.cur() {
+            return None;
+        }
+        let r = match self.sub {
+            Some(f) if n >= f => &self.t.branch(f).prefix[n - f],
+            _ => &self.t.prefix[n + 1],
+        };
+        r.head().map(|h| h.h)
+    }
+
+    /// 不变量 6：模型算的「应当冻结」——报来时就判了分叉，或者本端长过了某个检查点、那一位的累积哈希和报的不一样。
+    fn expect_frozen(&self) -> bool {
+        self.forked || self.checks.iter().any(|c| self.local_acc(c.n).is_some_and(|h| h != c.h))
+    }
+
     /// 影子重放补到前 `k` 条（Hub 重新送本端已有的条目，seq 从 1 起）。
     fn replay_to(&mut self, k: usize) {
         let have = match &self.s.resync {
@@ -447,11 +567,12 @@ impl<'a> Run<'a> {
             return;
         }
         // `on_roster` 影子分支，条目合法、不分叉时做的事（一次补到 k 条：中间各条的 `caught_up_with` 用的是同一时刻）
-        let pre = self.t.prefix[k].clone();
+        let pre = self.pre(k);
         self.with(|s, e| {
             s.roster_seq = s.roster_seq.max(k as i64);
             s.resync = Some(pre);
-            if k >= s.roster.len() as usize {
+            // 冻结了影子重放就不再算追上（`on_roster` 影子分支的 `resync_done`）
+            if k >= s.roster.len() as usize && s.frozen.is_none() {
                 s.resync = None;
             }
             if s.welcomed && s.roster_seq >= s.roster_target {
@@ -477,17 +598,12 @@ impl<'a> Run<'a> {
             self.feed(cur, k, seq0);
             return;
         }
-        // `on_roster` 正常分支，条目合法时做的事
-        let pre = self.t.prefix[k].clone();
+        // `on_roster` 正常分支，条目合法时做的事：换上前缀名册，收尾和 `on_roster` 共用（核对检查点、高水位、追平判定）
+        let pre = self.pre(k);
         self.with(|s, e| {
             s.roster = pre;
             s.roster_seq = s.roster_seq.max(seq0 + (k - cur) as i64 - 1);
-            if s.welcomed && s.roster_seq >= s.roster_target {
-                s.initial_replay_done = true;
-            }
-            s.high_water(e);
-            let _ = s.caught_up_with(false, e);
-            s.changes += 1;
+            s.after_apply(e);
         });
     }
 
@@ -504,24 +620,29 @@ impl<'a> Run<'a> {
             }
             return;
         }
-        // `on_roster` 两个分支里条目不生效（`RosterSkip`）时做的事
+        // `on_roster` 两个分支里条目不生效（`RosterSkip`）时做的事：正常分支走共用的收尾，影子分支照它自己的收尾
         self.with(|s, e| {
             s.roster_seq = s.roster_seq.max(seq0 + JUNK - 1);
+            if s.resync.is_none() {
+                s.after_apply(e);
+                return;
+            }
             if s.welcomed && s.roster_seq >= s.roster_target {
                 s.initial_replay_done = true;
-            }
-            if s.resync.is_none() {
-                s.high_water(e);
             }
             let _ = s.caught_up_with(false, e);
             s.changes += 1;
         });
     }
 
-    /// 逐条喂真条目：第 from+1 到第 to 条，seq 从 `seq0` 起。
+    /// 逐条喂本端这条分支（换过条目的是替换分支）的真条目：第 from+1 到第 to 条，seq 从 `seq0` 起。
     fn feed(&mut self, from: usize, to: usize, seq0: i64) {
-        let t = self.t;
-        for (j, entry) in t.entries.iter().enumerate().take(to).skip(from) {
+        let (t, sub) = (self.t, self.sub);
+        for j in from..to {
+            let entry = match sub {
+                Some(f) if j >= f => &t.branch(f).entries[j - f],
+                _ => &t.entries[j],
+            };
             let seq = seq0 + (j - from) as i64;
             let m = Incoming { conv: DEFAULT_ROSTER_CONV, seq, cseq: seq, from: "mac", body: entry.bytes() };
             self.with(|s, e| {
@@ -538,7 +659,11 @@ impl<'a> Run<'a> {
         self.behind = false;
         let t = self.t;
         let st = self.with(|s, e| s.note_peer_head(&t.mac, head, e));
+        if st == Some(HeadStatus::Forked) {
+            self.forked = true;
+        }
         if st == Some(HeadStatus::Ahead) {
+            self.checks.push(head);
             self.pending.push((head.n, cur));
             self.bound = self.bound.max((u64::from(head.n) + 1).min(u64::from(cur) + SLACK as u64));
         }
@@ -547,8 +672,9 @@ impl<'a> Run<'a> {
             assert!(!self.behind, "{}：从上一次报来起名册没长，放弃过的名册头 n={} 再报又重新等了（不变量 2）", what(), head.n);
         }
         // 在册 device 报的、报来那一刻不超过本端条数 + 16 的，受不变量 1 保护
-        if cur > 0 && u64::from(head.n) < u64::from(cur) + SLACK as u64 {
-            self.protected = self.protected.max(u64::from(head.n) + 1);
+        if cur > 0 && u64::from(head.n) < u64::from(cur) + SLACK as u64 && u64::from(head.n) + 1 > self.protected {
+            self.protected = u64::from(head.n) + 1;
+            self.protected_head = Some(head);
         }
         self.last = Some(head);
     }
@@ -580,11 +706,20 @@ impl<'a> Run<'a> {
                 return None;
             }
             let now = s.now();
-            Some(s.envelope_head(key, true, now, "n/node/cmd", 0, e))
+            let v = s.envelope_head(key, true, now, "n/node/cmd", 0, e);
+            if v == EnvHead::Forked {
+                // 照 `MemberSession`：device 的信判出分叉，按分叉冻结
+                s.fork_freeze(format!("env ctr={}", key.ctr), e);
+            }
+            Some(v)
         });
+        if v == Some(EnvHead::Forked) {
+            self.forked = true;
+        }
         if v != Some(EnvHead::Ahead) {
             return;
         }
+        self.checks.push(env.head);
         let n1 = u64::from(env.head.n) + 1;
         let cap = u64::from(cur) + SLACK as u64;
         let (inside, claim) = (n1 <= cap, n1.min(cap));
@@ -662,6 +797,9 @@ impl<'a> Run<'a> {
         // 第一次处理时落在本端 + 16 以内（或者上面 `late` 那样按没处理记的）、哈希是真名册的，和握手入口一样受不变量 1 保护
         // （性质 2）
         if (fresh || late) && inside && self.t.prefix.get(env.head.n as usize + 1).and_then(Roster::head).is_some_and(|h| h == env.head) {
+            if n1 > self.protected {
+                self.protected_head = Some(env.head);
+            }
             self.protected = self.protected.max(n1);
             if fresh && !newest {
                 self.stats.reordered += 1;
@@ -710,7 +848,14 @@ impl<'a> Run<'a> {
                 }
             }
             Ev::Grow => {
-                if self.s.resync.is_none() && cur + 1 < self.t.prefix.len() {
+                if self.s.resync.is_none() && cur < self.max_len() {
+                    self.grow_to(cur + 1);
+                }
+            }
+            Ev::Sub => {
+                if self.s.resync.is_none() && self.sub.is_none() && cur < self.t.entries.len() {
+                    self.sub = Some(cur);
+                    self.stats.subbed += 1;
                     self.grow_to(cur + 1);
                 }
             }
@@ -755,13 +900,30 @@ impl<'a> Run<'a> {
         if let Some(v) = self.violation.take() {
             panic!("{}：{v}", what());
         }
-        assert!(self.s.frozen.is_none(), "{}：冻结了（断言会空过）", what());
+        // 不变量 6：冻结与否和模型算的一样；冻结了其余断言不再做
+        let (frozen, expect) = (self.s.frozen.is_some(), self.expect_frozen());
+        assert_eq!(
+            frozen,
+            expect,
+            "{}：冻结={frozen}，模型算的应当冻结={expect}（检查点 {:?}，换的位置 {:?}，本端 {} 条，冻结证据 {:?}）",
+            what(),
+            self.checks.iter().map(|c| c.n).collect::<Vec<_>>(),
+            self.sub,
+            self.cur(),
+            self.s.frozen
+        );
+        if frozen {
+            return;
+        }
         let len = u64::from(self.s.roster.len());
         if self.protected > len {
             self.stats.protected += 1;
             assert!(!open, "{}：真名册头（声称 {} 条）被抹掉，握手放行了", what(), self.protected);
             let kept = self.s.ahead_n.max(self.s.withheld_n);
             assert!(kept >= self.protected, "{}：真名册头（声称 {} 条）被调低到 {kept}", what(), self.protected);
+        } else if let Some(h) = self.protected_head {
+            // 不变量 1 加强：按条数到了的，必须按哈希也到了（没冻结的前提下）
+            assert_eq!(self.local_acc(h.n), Some(h.h), "{}：真名册头（第 {} 条）按条数到了，哈希对不上却没冻结", what(), h.n);
         }
         assert!(self.s.withheld_n >= self.withheld, "{}：withheld_n 从 {} 降到 {}", what(), self.withheld, self.s.withheld_n);
         self.withheld = self.s.withheld_n;
@@ -806,12 +968,26 @@ impl<'a> Run<'a> {
     fn finish(&mut self, what: &dyn Fn() -> String) {
         self.settle();
         self.check(&|| format!("{}，老实重连、重放完、等满", what()));
-        if self.protected > self.s.roster.len() as u64 {
-            assert!(self.hold(), "{}：放弃以后不拦握手", what());
+        if self.s.frozen.is_none() {
+            if self.protected > self.s.roster.len() as u64 {
+                assert!(self.hold(), "{}：放弃以后不拦握手", what());
+            }
+            let cur = self.cur();
+            assert!(cur + SLACK <= self.max_len(), "{}：分支不够长（本端 {cur} 条，最多 {} 条）", what(), self.max_len());
+            self.grow_to(cur + SLACK);
+            self.hub(HubLinkEvent::Welcome { session: self.next, heads: heads((cur + SLACK) as i64) });
+            let (frozen, expect) = (self.s.frozen.is_some(), self.expect_frozen());
+            assert_eq!(frozen, expect, "{}，收尾：冻结={frozen}，模型算的应当冻结={expect}", what());
         }
-        let cur = self.cur();
-        self.grow_to(cur + SLACK);
-        self.hub(HubLinkEvent::Welcome { session: self.next, heads: heads((cur + SLACK) as i64) });
+        if self.s.frozen.is_some() {
+            if !self.forked {
+                self.stats.check_frozen += 1;
+            }
+            return;
+        }
+        if self.sub.is_some() {
+            self.stats.sub_open += 1;
+        }
         let (open, confirmed) = (self.open(), self.confirmed());
         assert!(
             open && confirmed,
@@ -879,12 +1055,12 @@ fn count(alpha: &[Ev], max: u32) -> u64 {
 
 /// 一组穷举：字母表、本端条数、有无高水位、最大长度、表的起点。
 type Job = (&'static [Ev], usize, bool, u32, Prefill);
-/// 一个随机序列线程：种子、条数、本端最多几条、（最短长度，长度跨度）、表的起点要不要随机。
-type RandomJob = (u64, usize, usize, (usize, usize), bool);
+/// 一个随机序列线程：种子、条数、本端最多几条、（最短长度，长度跨度）、表的起点要不要随机、字母表。
+type RandomJob = (u64, usize, usize, (usize, usize), bool, &'static [Ev]);
 
-/// 固定种子（xorshift64）的随机序列：`n` 条，本端 1–`lmax` 条，长度 `lmin`–`lmin + lspan - 1`，字母表 [`ALL`]；
+/// 固定种子（xorshift64）的随机序列：`n` 条，本端 1–`lmax` 条，长度 `lmin`–`lmin + lspan - 1`，字母表 `alpha`；
 /// `prefill` 为真时表的起点也随机（一半空表，满表水位低、高各四分之一）。
-fn random(t: &Truth, seed: u64, n: usize, lmax: usize, (lmin, lspan): (usize, usize), prefill: bool) -> Stats {
+fn random(t: &Truth, seed: u64, n: usize, lmax: usize, (lmin, lspan): (usize, usize), prefill: bool, alpha: &[Ev]) -> Stats {
     let mut x = seed;
     let mut rnd = |m: usize| {
         x ^= x << 13;
@@ -902,7 +1078,7 @@ fn random(t: &Truth, seed: u64, n: usize, lmax: usize, (lmin, lspan): (usize, us
             1 => Prefill::FullHigh,
             _ => Prefill::Empty,
         };
-        let seq: Vec<Ev> = (0..len).map(|_| ALL[rnd(ALL.len())]).collect();
+        let seq: Vec<Ev> = (0..len).map(|_| alpha[rnd(alpha.len())]).collect();
         st = st.sum(run_with(t, l, high, p, &seq));
     }
     st
@@ -923,8 +1099,8 @@ fn sweep(t: &Truth, jobs: &[Job], randoms: &[RandomJob]) -> Stats {
                 st
             }));
         }
-        for &(seed, n, lmax, lens, prefill) in randoms {
-            hs.push(sc.spawn(move || random(t, seed, n, lmax, lens, prefill)));
+        for &(seed, n, lmax, lens, prefill, alpha) in randoms {
+            hs.push(sc.spawn(move || random(t, seed, n, lmax, lens, prefill, alpha)));
         }
         hs.into_iter().map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).fold(Stats::default(), Stats::sum)
     })
@@ -939,8 +1115,9 @@ fn seed(k: u64) -> u64 {
 const PREFILLS: [Prefill; 3] = [Prefill::Empty, Prefill::FullLow, Prefill::FullHigh];
 
 /// 穷举：[`BASE`] 在本端 [`LENS`] 条、有无高水位上，最长 4 个事件的全部序列；[`FOCUS`]、[`TIMER`] 在本端 [`FOCUS_LENS`]
-/// 条上，最长 5 个事件的全部序列；[`MULTI`] 在 [`MULTI_JOBS`] 上，最长 [`MULTI_MAX`] 个事件的全部序列；
-/// 再用固定种子在 [`ALL`] 上跑 [`RANDOM`] 个随机序列（表的起点也随机）。各组分线程跑。
+/// 条上，最长 5 个事件的全部序列；[`MULTI`] 在 [`MULTI_JOBS`] 上，最长 [`MULTI_MAX`] 个事件的全部序列；[`SUB`] 在 [`SUB_JOBS`]
+/// 上，最长 4 个事件的全部序列；再用固定种子在 [`ALL`] 上跑 [`RANDOM`] 个随机序列（表的起点也随机），在 [`ALL_SUB`] 上跑
+/// [`RANDOM_SUB`] 个。各组分线程跑。
 #[test]
 fn head_invariants_hold_on_short_sequences() {
     let started = Instant::now();
@@ -948,22 +1125,27 @@ fn head_invariants_hold_on_short_sequences() {
     let base = LENS.iter().flat_map(|l| [(&BASE[..], *l, false, 4, Prefill::Empty), (&BASE[..], *l, true, 4, Prefill::Empty)]);
     let focus = FOCUS_LENS.iter().flat_map(|l| [(&FOCUS[..], *l, false, 5, Prefill::Empty), (&TIMER[..], *l, false, 5, Prefill::Empty)]);
     let multi = MULTI_JOBS.iter().map(|&(l, p)| (&MULTI[..], l, false, MULTI_MAX, p));
-    let jobs: Vec<Job> = base.chain(focus).chain(multi).collect();
-    let randoms: Vec<_> = (0..RANDOM_THREADS).map(|k| (seed(k), RANDOM / RANDOM_THREADS as usize, 40, (5, 8), true)).collect();
+    let sub = SUB_JOBS.iter().map(|&(l, high)| (&SUB[..], l, high, 4, Prefill::Empty));
+    let jobs: Vec<Job> = base.chain(focus).chain(multi).chain(sub).collect();
+    let mut randoms: Vec<RandomJob> =
+        (0..RANDOM_THREADS).map(|k| (seed(k), RANDOM / RANDOM_THREADS as usize, 40, (5, 8), true, &ALL[..])).collect();
+    randoms.push((seed(RANDOM_THREADS), RANDOM_SUB, 20, (5, 8), true, &ALL_SUB[..]));
     let total = sweep(&t, &jobs, &randoms);
     let exhaustive: u64 = jobs.iter().map(|j| count(j.0, j.3)).sum();
-    assert_eq!(total.seqs, exhaustive + RANDOM as u64);
+    assert_eq!(total.seqs, exhaustive + (RANDOM + RANDOM_SUB) as u64);
     // 防空过：每条断言都真的断言到了
     assert!(total.rereports > 0 && total.releases > 0 && total.giveups > 0 && total.protected > 0, "{total:?}");
     assert!(total.spent_far > 0 && total.spent_inside > 0 && total.fresh_far > 0 && total.reordered > 0, "{total:?}");
     assert!(total.late_inside > 0, "{total:?}");
     assert!(total.timed > 0, "{total:?}");
+    assert!(total.subbed > 0 && total.check_frozen > 0 && total.sub_open > 0, "{total:?}");
     eprintln!("head_invariants_hold_on_short_sequences：{total:?}，{:.1} 秒", started.elapsed().as_secs_f64());
 }
 
 /// 大规模（不进 CI，`--ignored` 手动跑；8 核机器上约一两分钟）：全部本端条数（1、2、3、15、16、17、31）、有无
 /// 高水位，[`BASE`] 穷举到长度 4，[`FOCUS`]、[`TIMER`] 到长度 5，[`ALL`] 到长度 3；[`MULTI`] 在本端 1、16、17 条、有无高水位、
-/// 三种表的起点上穷举到长度 5；再加大规模的随机序列（160,000 条，空表）和 100,000 条表的起点随机、长度 5–14 的。
+/// 三种表的起点上穷举到长度 5；[`SUB`] 在本端 1、2、16、17 条、有无高水位上穷举到长度 5；再加大规模的随机序列（160,000 条，
+/// 空表）、100,000 条表的起点随机、长度 5–14 的和 20,000 条带换条目的（[`ALL_SUB`]，本端 1–20 条）。
 #[test]
 #[ignore = "大规模枚举，手动跑：cargo test -p pa-e2e --lib head_invariants_hold_at_large_scale -- --ignored"]
 fn head_invariants_hold_at_large_scale() {
@@ -982,24 +1164,38 @@ fn head_invariants_hold_at_large_scale() {
             jobs.extend(PREFILLS.map(|p| (&MULTI[..], l, high, 5, p)));
         }
     }
-    let mut randoms = vec![(0x1234_5678_9abc_def1u64, 60_000, 31, (5, 6), false)];
-    randoms.extend((0..2u64).map(|k| (0x0bad_f00d_1234_5678u64 ^ (k + 7).wrapping_mul(0x9e37_79b9_7f4a_7c15), 50_000, 40, (5, 8), false)));
-    randoms.extend((0..4u64).map(|k| (0x5eed_4b4b_0000_0001u64 ^ (k + 3).wrapping_mul(0x9e37_79b9_7f4a_7c15), 25_000, 40, (5, 10), true)));
+    for l in [1usize, 2, 16, 17] {
+        for high in [false, true] {
+            jobs.push((&SUB[..], l, high, 5, Prefill::Empty));
+        }
+    }
+    let mut randoms: Vec<RandomJob> = vec![(0x1234_5678_9abc_def1u64, 60_000, 31, (5, 6), false, &ALL[..])];
+    randoms.extend(
+        (0..2u64).map(|k| (0x0bad_f00d_1234_5678u64 ^ (k + 7).wrapping_mul(0x9e37_79b9_7f4a_7c15), 50_000, 40, (5, 8), false, &ALL[..])),
+    );
+    randoms.extend(
+        (0..4u64).map(|k| (0x5eed_4b4b_0000_0001u64 ^ (k + 3).wrapping_mul(0x9e37_79b9_7f4a_7c15), 25_000, 40, (5, 10), true, &ALL[..])),
+    );
+    randoms.extend(
+        (0..2u64).map(|k| (0x5eed_5b5b_0000_0001u64 ^ (k + 5).wrapping_mul(0x9e37_79b9_7f4a_7c15), 10_000, 20, (5, 8), true, &ALL_SUB[..])),
+    );
     let total = sweep(&t, &jobs, &randoms);
     let exhaustive: u64 = jobs.iter().map(|j| count(j.0, j.3)).sum();
-    assert_eq!(total.seqs, exhaustive + 260_000);
+    assert_eq!(total.seqs, exhaustive + 280_000);
     assert!(total.spent_far > 0 && total.spent_inside > 0 && total.fresh_far > 0 && total.reordered > 0, "{total:?}");
     assert!(total.late_inside > 0, "{total:?}");
+    assert!(total.subbed > 0 && total.check_frozen > 0 && total.sub_open > 0, "{total:?}");
     eprintln!("head_invariants_hold_at_large_scale：{total:?}，{:.1} 秒", started.elapsed().as_secs_f64());
 }
 
 /// 注入（克隆预先验过的前缀名册）和逐条喂真条目，每一步看得见的状态一样：覆盖回滚式 welcome 加重放、`CursorAhead` 以后
 /// 部分重放再来低 welcome、连着时报真名册头再重放、不生效的消息（正常分支和影子分支）、名册中途变长、同一个名册头再报、
-/// 信封入口和重投、乱序来的信和重投更早的信，以及收尾里的名册变长。本端 16 条，有无高水位。
+/// 信封入口和重投、乱序来的信和重投更早的信、换条目（检查点在换的位置之前、之上、之后，换完重放替换分支，没人报头的位置被换），
+/// 以及收尾里的名册变长。`snap` 里有名册状态，冻结的时刻对不上就会挂。本端 16 条，有无高水位。
 #[test]
 fn injected_replay_matches_real_feed() {
     let t = truth(16 + 2 * SLACK + 4);
-    let scripts: [&[Ev]; 8] = [
+    let scripts: [&[Ev]; 12] = [
         &[Ev::Down, Ev::Head(0), Ev::Wel0, Ev::Replay, Ev::Wait],
         &[Ev::Cursor, Ev::ReplayPart, Ev::Down, Ev::Head(15), Ev::Wel0, Ev::ReplayPart, Ev::Replay, Ev::Wait],
         &[Ev::Wel0, Ev::Head(0), Ev::Replay, Ev::Head(1000), Ev::Wait],
@@ -1008,6 +1204,10 @@ fn injected_replay_matches_real_feed() {
         &[Ev::WelHigh, Ev::Skip, Ev::Head(15), Ev::Wel0, Ev::Skip, Ev::Replay, Ev::Wait, Ev::Again],
         &[Ev::Skip, Ev::Env(16), Ev::Wait, Ev::Grow, Ev::Redeliver, Ev::Env(17), Ev::Half, Ev::Grow, Ev::Redeliver, Ev::Wait],
         &[Ev::Down, Ev::Env(1000), Ev::Old(0), Ev::Wel0, Ev::Old(15), Ev::Skip, Ev::Replay, Ev::ReAt(0), Ev::Grow, Ev::ReAt(1), Ev::Wait],
+        &[Ev::Head(1), Ev::Sub, Ev::Grow, Ev::Grow, Ev::Again],
+        &[Ev::Env(1), Ev::Wait, Ev::Sub, Ev::Skip, Ev::Head(0), Ev::Grow, Ev::Redeliver],
+        &[Ev::Sub, Ev::Head(0), Ev::Wel0, Ev::Replay, Ev::Grow, Ev::Wait],
+        &[Ev::Head(3), Ev::Sub, Ev::Grow, Ev::Skip, Ev::Wait],
     ];
     for high in [false, true] {
         for seq in scripts {
@@ -1020,8 +1220,14 @@ fn injected_replay_matches_real_feed() {
             }
             for r in [&mut fake, &mut real] {
                 r.settle();
-                let cur = r.cur();
-                r.grow_to(cur + SLACK);
+            }
+            assert_eq!(fake.snap(), real.snap(), "高水位={high} {seq:?} 收尾，重放完");
+            // 冻结了就到此为止（和 `finish` 一样，不再长）
+            if fake.s.frozen.is_none() {
+                for r in [&mut fake, &mut real] {
+                    let cur = r.cur();
+                    r.grow_to(cur + SLACK);
+                }
             }
             assert_eq!(fake.snap(), real.snap(), "高水位={high} {seq:?} 收尾");
             assert!(fake.violation.is_none() && real.violation.is_none(), "高水位={high} {seq:?}");

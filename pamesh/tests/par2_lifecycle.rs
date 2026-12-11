@@ -83,6 +83,20 @@ fn assert_dir_0700_files_0600(dir: &Path) {
     }
 }
 
+/// 目录里每一项的名字和内容（子目录只记名字）。比较时不打印内容：identity.json 里有私钥。
+fn dir_files(dir: &Path) -> Vec<(String, Option<Vec<u8>>)> {
+    let mut v: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .map(|e| {
+            let body = e.file_type().unwrap().is_file().then(|| fs::read(e.path()).unwrap());
+            (e.file_name().to_string_lossy().into_owned(), body)
+        })
+        .collect();
+    v.sort();
+    v
+}
+
 fn assert_secret_never_leaked(secret: &str, dirs: &[&Path], streams: &[&str]) {
     for (idx, s) in streams.iter().enumerate() {
         assert!(!s.contains(secret), "恢复/人密钥泄露到非秘密流 #{idx}");
@@ -256,6 +270,8 @@ async fn par2_full_lifecycle_init_pair_roster_hubs_revoke_recover_m2() {
     assert_eq!(ji["hubs"][0]["hub_id"], "home");
     assert_eq!(ji["hubs"][0]["addrs"][0], "wss://home.invalid/hub");
     assert_secret_never_leaked(&rk1, &[], &[&ji_out.stdout, &ji_out.stderr]);
+    // 配对之前落盘的高水位（只有创世），下面 roster head 用它造一个「高水位低于名册头」的目录
+    let early_hw = fs::read(dev1.join("roster_high.json")).unwrap();
 
     // 4. PAR2 pair（Device + Node 均走 <net_id>/sys/pair/<cid>）
     run_concurrent_pair(&ws_url, &tok_path, &net_id, &dev1, &dev2, "laptop-dev", "device", "device", None).await;
@@ -285,6 +301,55 @@ async fn par2_full_lifecycle_init_pair_roster_hubs_revoke_recover_m2() {
     assert_eq!(serde_json::from_str::<Value>(&st_online.stdout).unwrap()["roster_state"], "CaughtUp");
     let st_offline = run_cli(&["pamesh", "--dir", &dev1_s, "--json", "roster", "status", "--offline"], "").await.unwrap();
     assert_eq!(serde_json::from_str::<Value>(&st_offline.stdout).unwrap()["roster_state"], "HomeUnreachable");
+
+    // roster head：名册头那一条的完整累积哈希和 roster show 的短指纹对得上；前面几条命令已经把高水位落盘到名册头，算覆盖到；
+    // 越界报错；输出里没有令牌、恢复密钥
+    let head_n = snap["head_n"].as_u64().unwrap();
+    let head_short = snap["head_short"].as_str().unwrap().replace('-', "");
+    let head_arg = head_n.to_string();
+    let head_args = ["pamesh", "--dir", &dev1_s, "--token-file", &tok_s, "--json", "roster", "head", &head_arg];
+    let hd_out = run_cli(&head_args, "").await.unwrap();
+    let hd: Value = serde_json::from_str(&hd_out.stdout).unwrap();
+    let acc = hd["acc"].as_str().unwrap();
+    assert!(acc.len() == 64 && acc.starts_with(&head_short), "{acc} / {head_short}");
+    assert_eq!((hd["n"].as_u64(), hd["roster_state"].as_str()), (Some(head_n), Some("CaughtUp")));
+    assert_eq!((hd["high_water_n"].as_u64(), &hd["covered_by_prior_high_water"]), (Some(head_n), &Value::Bool(true)), "{hd}");
+    // 只读：把落盘的高水位换回配对之前那份（低于名册头）再跑两次，两次都不算覆盖，roster_high.json 和目录里别的文件逐字节
+    // 不变。照常打开的话第一次同步就把高水位推进到名册头，第二次会报覆盖到
+    let hw_path = dev1.join("roster_high.json");
+    fs::write(&hw_path, &early_hw).unwrap();
+    let dir_before = dir_files(&dev1);
+    for run in 0..2 {
+        let out = run_cli(&head_args, "").await.unwrap();
+        let v: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!((v["acc"].as_str(), &v["covered_by_prior_high_water"]), (Some(acc), &Value::Bool(false)), "第 {run} 次：{v}");
+        assert!(v["high_water_n"].as_u64().is_some_and(|n| n < head_n), "第 {run} 次：{v}");
+        assert!(fs::read(&hw_path).unwrap() == early_hw, "第 {run} 次：roster head 推进了落盘的高水位");
+        let after = dir_files(&dev1);
+        let names: Vec<&str> = after.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(after == dir_before, "第 {run} 次：roster head 改了成员目录里的文件（{names:?}）");
+    }
+    // 同一个身份目录被别的进程开着（守护进程就是这样打开的）：拿不到目录锁，报「已经有进程在用」，要先停掉它
+    let roster_conv = init_json["roster_conv"].as_str().unwrap().to_owned();
+    let held = pa_e2e::SharedRoster::open_single_dir(
+        &dev1,
+        pa_e2e::SharedRosterConfig { roster_conv, ..Default::default() },
+        pa_e2e::MemberConfig::default(),
+    )
+    .unwrap();
+    let err = run_cli(&head_args, "").await.unwrap_err();
+    assert!(err.to_string().contains("已经有进程在用"), "{err}");
+    drop(held);
+    let g_out = run_cli(&["pamesh", "--dir", &dev1_s, "--token-file", &tok_s, "roster", "head", "0"], "").await.unwrap();
+    assert!(g_out.stdout.contains("名册第 0 条的累积哈希："), "{}", g_out.stdout);
+    assert!(g_out.stdout.contains("这条命令只读") && g_out.stdout.contains("已经不低于第 0 条"), "{}", g_out.stdout);
+    let past = (head_n + 1).to_string();
+    let err = run_cli(&["pamesh", "--dir", &dev1_s, "--token-file", &tok_s, "roster", "head", &past], "").await.unwrap_err();
+    assert!(matches!(err, PameshError::InvalidArg(_)), "{err}");
+    for out in [&hd_out, &g_out] {
+        assert!(!out.stdout.contains(TEST_TOKEN) && !out.stderr.contains(TEST_TOKEN), "令牌出现在 roster head 的输出里");
+    }
+    assert_secret_never_leaked(&rk1, &[], &[&hd_out.stdout, &hd_out.stderr, &g_out.stdout, &g_out.stderr]);
 
     // 6. PAR2 M1 hubs add / set-addr（含 home 更新保留验证与 cli-meta 刷新）/ set-home / list / remove
     let pin_hex = "a".repeat(64);

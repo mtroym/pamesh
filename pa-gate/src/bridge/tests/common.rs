@@ -346,6 +346,13 @@ impl TestRoster {
     }
 }
 
+/// 名册头 `head` 后面接上条目 `e` 以后的真名册头。device 经 Link 报的更新名册头要先造好条目再算：名册长到那一条时本端核对
+/// 累积哈希，编的哈希会被当成分叉冻结（`docs/specs/e2e.md` §4.1「对端名册头检查点」）。
+pub fn head_after(head: pa_link::RosterHead, e: &Entry) -> pa_link::RosterHead {
+    let h = pa_e2e::roster::next_head(&pa_e2e::Head { n: head.n, h: head.acc }, e);
+    pa_link::RosterHead { n: h.n, acc: h.h }
+}
+
 /// device 往 Hub 的名册会话发条目（信箱客户端，cid `dev`）。
 pub struct Publisher {
     pub c: Client,

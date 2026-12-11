@@ -55,7 +55,9 @@ pub trait Roster: Send + Sync + 'static {
     fn kex_clash(&self, kex_pub: &[u8; 32]) -> bool;
     /// device 报了比本地新的名册头：本端进入名册落后（握手确认之后第 1 条）。`pa-link` 只管交上来、照样以 BYE `roster`
     /// 关这条路由；离谱（比本地知道的大太多）的不理、等满放弃过的同一个名册头不再重新等（放弃以后共享名册在条目到达前只拦握手，见 [`Roster::handshake_hold`]），
-    /// 这些判断由实现做（`pa-gate` 交给 `pa-e2e` 的 `Session::note_peer_head`，和信封第 6 步同一份规则）。
+    /// 这些判断由实现做（`pa-gate` 交给 `pa-e2e` 的 `Session::note_peer_head`，和信封第 6 步同一份规则）。实现还要按位置记下
+    /// `head` 的累积哈希，名册长到那一条时核对、对不上按分叉冻结（`docs/specs/e2e.md` §4.1「对端名册头检查点」）：只按条数算到达的话，
+    /// Hub 在那个位置换一条别的合法条目就能解除拦握手。
     fn note_newer_head(&self, from: &Fpr, head: RosterHead);
     /// 分叉证据：device → 冻结，node → 只告警（握手确认之后第 1 条）。
     fn note_fork(&self, from: &Fpr, head: RosterHead);

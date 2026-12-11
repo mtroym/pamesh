@@ -24,7 +24,7 @@ use crate::session_types::{
     Stats, Status,
 };
 use crate::shared::{EnvHead, EnvHeadKey, EventDispatcher, SharedInner, SharedRoster, elapsed};
-use crate::store::{State, StateStore, StoreError, open_dir_split};
+use crate::store::{State, StateStore, StoreError, open_dir_read_only, open_dir_split};
 
 use ns::{ConvNs, may_author_in, parse_conv_for_roster, recipients};
 
@@ -470,6 +470,25 @@ impl MemberSession {
             return Err(Error::NotPinned);
         }
         shared.mount_high_water_store(hw, Box::new(hw_file))?;
+        Ok(Self::from_parts(id, st, Box::new(store), shared, cfg))
+    }
+
+    /// 只读打开成员目录、挂载到 `shared`：和 [`Self::open_dir`] 一样拿目录锁（守护进程开着同一个目录时报
+    /// [`StoreError::Locked`]），但不改目录里的任何文件。落盘的高水位（`roster_high.json`，旧版目录还有 `state.json.roster_acc`）
+    /// 只经 [`SharedRoster::mount_high_water`] 纳入防回滚核对，不挂写句柄：Hub 给的名册在高水位那一条对不上照样按分叉冻结，
+    /// 名册长得再多，落盘的高水位也不动。写 `state.json` 一律报错（处理名册消息不写它）。
+    ///
+    /// 给只看不改的命令用：反复运行结论不变，也不会把这台机器落盘的防回滚状态推进到 Hub 这次给的名册头。`shared` 自己挂着
+    /// 高水位存储（[`crate::SharedRosterConfig::high_store`]、[`SharedRoster::mount_high_water_store`]）的话照样会落盘，
+    /// 调用方要给一个没挂存储的。
+    pub fn open_dir_read_only(dir: &Path, shared: Arc<SharedRoster>, cfg: MemberConfig) -> Result<Self, Error> {
+        let (id, mut st, store, hw) = open_dir_read_only(dir)?;
+        if st.genesis != Some(shared.genesis().0) {
+            return Err(Error::NotPinned);
+        }
+        for h in [hw, st.high.take()].into_iter().flatten() {
+            shared.mount_high_water(h)?;
+        }
         Ok(Self::from_parts(id, st, Box::new(store), shared, cfg))
     }
 

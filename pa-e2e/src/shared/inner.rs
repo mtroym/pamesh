@@ -8,6 +8,7 @@ use crate::keys::{Fpr, RosterState, short_hex};
 use crate::roster::{Head, HeadStatus, OldFormatHold, Roster, RosterError};
 use crate::session_types::{Clock, Event, ROSTER_WAIT};
 
+use super::checkpoint::{SignerChecks, Via};
 use super::link::LinkTrack;
 use super::{FEEDER_STALL_AFTER, FeederRole, HEAD_SLACK, elapsed};
 
@@ -131,6 +132,9 @@ pub(crate) struct SharedInner {
     /// 名册里 device 的个数（含已吊销的），每项最多 [`ENV_FAR_PER_SIGNER`] 封信加一个水位。只在内存里，重启清空（重启本来就清掉全部记下的
     /// 名册头）。
     pub(crate) env_seen: HashMap<Fpr, SignerEnvs>,
+    /// 对端名册头检查点：在册 device 报的、比本端新的名册头按报头者记下 `(n, h)`，主名册长到第 n 条时核对哈希（见
+    /// [`super::checkpoint`]）。每个报头者有上界，只在内存里，重启清空。
+    pub(crate) peer_checks: HashMap<Fpr, SignerChecks>,
     pub(crate) frozen: Option<String>,
     pub(crate) watch: HashMap<[u8; 32], Option<RosterError>>,
     pub(crate) rollback_logged: bool,
@@ -176,6 +180,7 @@ impl SharedInner {
             ahead_since: now,
             withheld_n: 0,
             env_seen: HashMap::new(),
+            peer_checks: HashMap::new(),
             frozen: None,
             watch: HashMap::new(),
             rollback_logged: false,
@@ -222,6 +227,7 @@ impl SharedInner {
             ahead_since: now,
             withheld_n: 0,
             env_seen: HashMap::new(),
+            peer_checks: HashMap::new(),
             frozen: None,
             watch: HashMap::new(),
             rollback_logged: false,
@@ -413,8 +419,9 @@ impl SharedInner {
                 self.flush_pending_old_format(emit);
             }
         }
-        // 名册头被真条目满足（不在影子重放中）就清零：不清的话，之后一次 `CursorAhead` 开影子重放，按很久
-        // 以前报头的 `ahead_since` 当场判放弃，误报 `RosterWithheld`。只按条数判（已知限制「到达只按条数判」，见 `docs/specs/e2e.md` §4.1）。
+        // 名册头被满足（不在影子重放中）就清零：不清的话，之后一次 `CursorAhead` 开影子重放，按很久
+        // 以前报头的 `ahead_since` 当场判放弃，误报 `RosterWithheld`。这里只看条数；那个位置的哈希在名册长到它的那一刻已经由
+        // 检查点核对过（`verify_checks` 在这之前跑），对不上已经冻结（`docs/specs/e2e.md` §4.1「对端名册头检查点」）。
         if self.resync.is_none() && self.ahead_n > 0 && u64::from(self.roster.len()) >= self.ahead_n {
             self.ahead_n = 0;
         }
@@ -540,8 +547,10 @@ impl SharedInner {
         self.freeze().is_none() && self.caught_up_with(false, emit)
     }
 
-    /// 信封收件第 6 步（名册头）在共享名册这一侧做的事：连着 home 先判离谱，再按位置核对；device 报的更新的名册头记账
-    /// （[`Self::head_ahead`]）。`MemberSession` 和枚举都走这里。
+    /// 信封收件第 6 步（名册头）在共享名册这一侧做的事：连着 home 先判离谱，再按位置核对；device 报的更新的名册头先记检查点
+    /// （[`Self::note_check`]，名册长到那里时核对哈希），再记账（[`Self::head_ahead`]）。检查点要在记账之前记：记账有几处提前
+    /// 返回（同一封信的重投、窗口外拿不准的信），检查点不能跟着被跳过。这台 device 对同一位置前后报了两个哈希时已经冻结，
+    /// 回 `Forked`（调用方稍后重试，信留在信箱里）。`MemberSession` 和枚举都走这里。
     pub(crate) fn envelope_head(
         &mut self,
         key: EnvHeadKey,
@@ -558,6 +567,9 @@ impl SharedInner {
             HeadStatus::Forked => EnvHead::Forked,
             HeadStatus::Ahead => {
                 if device {
+                    if !self.note_check(&key.signer, key.head, Via::Envelope { ctr: key.ctr }, emit) {
+                        return EnvHead::Forked;
+                    }
                     self.envelope_head_ahead(key, now, conv, seq, emit);
                 }
                 EnvHead::Ahead
@@ -634,6 +646,10 @@ impl SharedInner {
     ///   处理记，见 [`Self::envelope_head_ahead`]；按次计的代价，协调方定，和一个 16 条以内的假名册头反复报一样）。
     ///
     /// 名册头一律不作废：只记最高的一个，离谱的盖过诚实的也不会把诚实的调低。返回这一次有没有抬高（发了 `RosterBehind`）。
+    ///
+    /// 这里只记条数（管拦不拦握手），不记哈希；哈希由调用方在这之前另记检查点（[`Self::note_check`]），名册长到那个位置
+    /// 时核对。不能把检查点挪进这里：好几种情况走不到这里（同一封信的重投、窗口外拿不准的信、旧格式冻结期间都不记账），
+    /// 检查点照样要记。
     pub(crate) fn head_ahead(
         &mut self,
         head_n: u32,

@@ -79,8 +79,12 @@ Hub 是自建的，但协议不信任它看内容。具体来说：
     动作类消息，不新建 Link 会话，数据类消息照常；名册超过 10 分钟没确认追平时，已有会话断了路由也不能再恢复；
   - 这些计时只在「有 device 报来更新的名册头」或「和 home 断开、追不平」时才开始。没有人报更新的名册头、home Hub 又一直报
     旧的名册头时，本端察觉不到自己落后，规范没有给这种情况定上限；
-  - 已知缺口：判断被扣的条目到没到只按条数，Hub 在那个位置送来另一条签名合法的条目就能解除拦截（`docs/specs/e2e.md` §4.1
-    「到达只按条数判」）。
+  - 被扣的条目到达时按 device 报的累积哈希核对，Hub 在那个位置或之前换进另一条签名合法的条目，按分叉冻结；真分叉还是报头的
+    device 编了假名册头，要先在报头的那台 device 上用只读的 `pamesh roster head <N>` 比对，再决定重启（`docs/specs/e2e.md`
+    §4.1「对端名册头检查点」）；
+  - 已知缺口：报来时就远超本端条数的名册头（比本端多 16 条以上），拦截在封顶处解除，哈希要等名册长到它报的位置才核对，
+    在那之前 Hub 能在中间换条目；连着 home 时这样的名册头还可能被判为离谱、根本不记，名册长到那里也不核对，Hub 在 welcome
+    里把条数报成本端已有的条数就能做到（`docs/specs/e2e.md` §4.1「被封顶的名册头只能事后核对」）。
 - **多 Hub 回切靠重连触发**：高优 Hub 卡顿但连接没断时，已经落到低优 Hub 中继上的会话不会自动切回，要等高优 Hub 的连接被
   心跳判死、重连上以后（`docs/specs/link-protocol.md` §4 末尾）。
 - **接入 Hub 用共享令牌**：新成员配对时也要先拿到 Hub 的访问令牌才能连上 Hub。v0.0.1 的 Hub 沿用令牌模式（不配 `--net`），
@@ -188,9 +192,15 @@ Hubs are self-hosted, but the protocol does not trust them with content. Specifi
   - these clocks only start when a device reports a newer head, or when home is disconnected or not caught up. If nobody
     reports a newer head and the home Hub keeps reporting the old one, the node cannot tell it is behind; the spec sets no
     bound for that case;
-  - known gap: whether a withheld entry has arrived is judged by count only, so a Hub can lift the block by serving a
-    different validly signed entry at that position (`docs/specs/e2e.md` §4.1, the "arrival judged by count only"
-    limitation).
+  - when a withheld entry arrives, it is checked against the cumulative hash the device reported; if the Hub served a
+    different validly signed entry at or before that position, the roster freezes as a fork. Before restarting, compare
+    with the read-only `pamesh roster head <N>`, first on the reporting device, to tell a real fork from a fake head made
+    up by the reporting device (`docs/specs/e2e.md` §4.1, "peer roster head checkpoints");
+  - known gap: for a head that was already far ahead when reported (more than 16 entries beyond the local roster), the
+    block lifts at the cap and the hash is only checked once the roster reaches the reported position, so until then the
+    Hub can swap entries in between; while connected to home such a head may even be judged bogus and not recorded at
+    all, so it is never checked, and the Hub can arrange that by reporting the local entry count in its welcome
+    (`docs/specs/e2e.md` §4.1, the "capped heads can only be checked after the fact" limitation).
 - **Hub access uses a shared token**: a new member also needs the Hub's access token to connect while pairing. The v0.0.1 Hub
   stays in token mode (no `--net`), which means every member holds the Hub's shared token, per-member isolation and
   connection quotas do not apply, and a misconfigured `hub_id` is not reported. Moving to member authentication later

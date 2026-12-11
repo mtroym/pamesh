@@ -3,7 +3,7 @@
 //! - 通过 `pa-client::mailbox::Client` 与 Hub 通信（支持多路径、SPKI 证书钉与 PAR1/PAR2 成员认证）；
 //! - 名册读写统一在 [`pa_e2e::SharedRoster`] + [`pa_e2e::MemberSession`] 上执行（PAR2 下启用 `enable_m2_ops`），
 //!   配对与全设备丢失自举直接驱动 [`pa_e2e::pairing`]，遵守 `MemberSession -> SharedRoster` 单向锁序与 `Handled::Retry => delivery.retry()`；
-//! - `open_synced_member` 强检 `RosterState::CaughtUp`；
+//! - `open_synced_member` 强检 `RosterState::CaughtUp`；只看不改的命令用 [`DirAccess::ReadOnly`] 打开，不推进落盘的高水位；
 //! - 绝不把令牌或恢复密钥写入日志或错误串。
 
 use std::collections::BTreeMap;
@@ -296,6 +296,7 @@ pub async fn open_synced_member(
 ) -> PameshResult<(Arc<SharedRoster>, MemberSession, LiveHub)> {
     let (shared, member, hub, state) = open_member_allow_unsettled(
         dir,
+        DirAccess::ReadWrite,
         roster_conv,
         meta,
         cfg,
@@ -310,9 +311,20 @@ pub async fn open_synced_member(
         io,
     )
     .await?;
+    let (member, hub) = require_caught_up(&shared, member, hub, state, io).await?;
+    Ok((shared, member, hub))
+}
 
+/// 同步完的名册要求是 [`RosterState::CaughtUp`]：冻结时报冻结原因，别的状态按等待追平超时报错（都先关掉 Hub 连接）。
+pub async fn require_caught_up(
+    shared: &SharedRoster,
+    member: MemberSession,
+    hub: LiveHub,
+    state: RosterState,
+    io: &mut CliIo<'_>,
+) -> PameshResult<(MemberSession, LiveHub)> {
     match state {
-        RosterState::CaughtUp => Ok((shared, member, hub)),
+        RosterState::CaughtUp => Ok((member, hub)),
         RosterState::Frozen => {
             let reason = shared.frozen().unwrap_or_else(|| "未知冻结原因".into());
             hub.flush_and_close(io).await;
@@ -325,10 +337,22 @@ pub async fn open_synced_member(
     }
 }
 
-/// 打开成员目录并尝试同步名册，允许返回非 `CaughtUp` 状态（供 `pamesh roster status` 诊断）。
+/// 成员目录怎么打开。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirAccess {
+    /// 照常（[`MemberSession::open_dir`]）：同步时把落盘的高水位推进到 Hub 给的名册头；离线建网留下的创世条目补发到 Hub。
+    ReadWrite,
+    /// 只读（[`MemberSession::open_dir_read_only`]）：落盘的高水位只核对、不推进，不改成员目录里的任何文件，也不往 Hub 补发
+    /// 离线创世。照样拿目录锁：守护进程开着同一个目录时报「已经有进程在用」。
+    ReadOnly,
+}
+
+/// 打开成员目录并尝试同步名册，允许返回非 `CaughtUp` 状态（供 `pamesh roster status` 诊断；`roster head` 只读打开以后
+/// 自己经 [`require_caught_up`] 要求追平）。
 #[allow(clippy::too_many_arguments)]
 pub async fn open_member_allow_unsettled(
     dir: &Path,
+    access: DirAccess,
     roster_conv: &str,
     meta: Option<&CliMeta>,
     cfg: Option<&PameshConfig>,
@@ -345,14 +369,20 @@ pub async fn open_member_allow_unsettled(
     verify_identity_file_0600(dir)?;
     let genesis_arr = read_pinned_genesis(dir)?
         .ok_or_else(|| PameshError::E2e("成员目录尚未钉住创世（请先执行 `pamesh init` 或 `pamesh pair join`）".into()))?;
-    let pending_genesis = read_pending_genesis_bytes(dir, genesis_arr)?;
+    let pending_genesis = match access {
+        DirAccess::ReadWrite => read_pending_genesis_bytes(dir, genesis_arr)?,
+        DirAccess::ReadOnly => None,
+    };
     let genesis = NetGenesis(genesis_arr);
 
     let shared = Arc::new(SharedRoster::new(
         genesis,
         SharedRosterConfig { roster_conv: roster_conv.to_owned(), enable_m2_ops, events: None, ..SharedRosterConfig::default() },
     )?);
-    let member = MemberSession::open_dir(dir, shared.clone(), MemberConfig::default())?;
+    let member = match access {
+        DirAccess::ReadWrite => MemberSession::open_dir(dir, shared.clone(), MemberConfig::default())?,
+        DirAccess::ReadOnly => MemberSession::open_dir_read_only(dir, shared.clone(), MemberConfig::default())?,
+    };
 
     let paths = resolve_hub_paths(cli_paths, meta, cfg)?;
     let effective_hub_id = hub_id.or_else(|| meta.and_then(|m| m.hub_id.as_deref()));

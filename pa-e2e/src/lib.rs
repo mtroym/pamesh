@@ -11,7 +11,8 @@
 //! - **单向锁序与 fail-closed**：全 crate 强制 **`MemberSession` → `SharedRoster`** 单向锁序，严禁信任/名册锁 `into_inner()`，
 //!   锁中毒全局 fail-closed 并阻断全部挂载身份的 `seal`/`handle`/`propose` 与 Link；
 //! - **物理分文件单写者**：`state.json` 归 [`MemberSession`] 独占，`roster_high.json` 归 [`SharedRoster`] 单写，
-//!   均采用 `0600` + `O_NOFOLLOW` + temp/`fsync`/`rename`，旧 `state.json.roster_acc` 先 `fsync` 新文件再单向迁移；
+//!   均采用 `0600` + `O_NOFOLLOW` + temp/`fsync`/`rename`，旧 `state.json.roster_acc` 先 `fsync` 新文件再单向迁移；只看不改的
+//!   调用方用 [`MemberSession::open_dir_read_only`]：照样拿目录锁，高水位只核对、不落盘，不改目录里的任何文件；
 //! - **仅 Device 触发冻结/落后**：`frozen` 与 `ahead` 仅由密码学验签的 `Kind::Device` 触发，node/web 仅产生 `ForkClaim` 告警；
 //! - **一份共享名册只由一条信箱连接喂**：连接事件按会话号走 [`SharedRoster::on_hub_event`]，会话号是各个 pa-client 自己
 //!   从 1 编的，两条连接喂同一份名册会互相干扰；能把多条连接挂到同一份名册的宿主用 [`SharedRoster::link_events_guard`]
@@ -20,11 +21,13 @@
 //!   （[`SharedRoster::caught_up`]）和 [`SharedRoster::roster_state`] 都回到追平；条目到达之前 [`SharedRoster::handshake_hold`]
 //!   为真（重连的 welcome 不清），影子重放没追上本端已有的条数时也为真，Link 据此拒 `new` 握手、`resume` 按
 //!   10 分钟上限，别的照追平处理。对端名册头一律不作废：离谱的基准含本端已应用的条数（Hub 调不低），记下时（不分连没连着
-//!   home）、放弃时都按「本端已应用的条数 + 16」封顶，Hub 抹不掉报来时不超过这个数的真名册头（只按条数算：
-//!   Hub 在被扣的位置送另一条合法条目就能解除，这是已知限制「到达只按条数判」，还没修），一次报头最多拦到名册再长
+//!   home）、放弃时都按「本端已应用的条数 + 16」封顶，Hub 抹不掉报来时不超过这个数的真名册头，一次报头最多拦到名册再长
 //!   16 条；从上一次记下起名册没长的，同一个名册头再报不重新等，名册每长一条，经握手、新发的信持续重报的能
 //!   再拦一轮；同一封信不管被投多少次只按第一次处理记一段（按签名者记超出窗口记过账的信和 `ctr`
 //!   水位，每个签名者最多 16 封）；连接事件里漏看的会话键数有上限，超了补喂时 fail-closed；
+//! - **到达按哈希核对**：device 报的更新名册头 `(n, h)` 按报头者记成检查点（每个报头者最多 20 个），名册长到第 n 条时核对
+//!   累积哈希，对不上按分叉冻结；报头者在核对之前被吊销也照样核对。Hub 在被扣的位置（或更早）换一条签名合法的条目，
+//!   条数到了也解除不了：到达那一刻就冻结。被封顶的名册头在封顶处按条数解除拦握手，哈希要等名册长到它报的位置才核对；
 //! - **人层默认拒绝跨人**：PAR2 模式下 `n/<node>`、`d/<pid>`、`w/<pid>` 严格按人隔离，跨人动作默认拒收。
 //!
 //! # 权威契约

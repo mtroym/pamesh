@@ -514,8 +514,8 @@ fn withheld_head_holds_handshakes_until_entries_arrive() {
 // - 断开 home 时判不了离谱；记下时（不分连没连着）封顶到「本端已应用的条数 + HEAD_SLACK」；
 // - 等满 `ROSTER_WAIT` 放弃、进 `withheld_n` 时，同样按「本端已应用的条数 + HEAD_SLACK」封顶。
 // 三条不变量（`docs/specs/e2e.md` §4.1）：
-// 1. Hub 抹不掉真名册头：报来那一刻不超过本端条数 + 16 的，Hub 造出的任何事件序列都不能把它丢掉或调低（只按条数算；Hub 在
-//    被扣的位置送另一条合法条目就能解除，是已知限制「到达只按条数判」，还没修，这里的用例不覆盖它）；
+// 1. Hub 抹不掉真名册头：报来那一刻不超过本端条数 + 16 的，Hub 造出的任何事件序列都不能把它丢掉或调低；到没到按哈希核对
+//    （Hub 在被扣的位置送另一条合法条目，名册长到那里时按分叉冻结，用例在 `tests/roster_checkpoint.rs`）；
 // 2. 离谱名册头的代价有上界（按每次报头计）：一次报头造成的拦握手最多到名册（从放弃那一刻起）再长 16 条就解除，
 //    不用重启；从上一次记下这个名册头起名册没长的，同一个名册头再报不重新等；名册每长一条，经握手、新发的信
 //    持续重报的能按新的「本端 + 16」再拦一轮；同一封信被重投只按第一次处理记一段（用例在 `tests/roster_redeliver.rs`）；
@@ -747,7 +747,8 @@ fn revoked_device_bogus_head_cannot_override_true_head() {
 /// 不变量 2，以及代价和「连着时一个 16 条以内的假名册头」一样。本端 3 条，三份共享名册：
 /// - X：断开 home 时 device 报离谱的名册头（`n = 本端 + 1000`，Link 握手入口 `note_peer_head`），之后重连；
 /// - E：同样的离谱名册头，带在断开时收到的信封里（信封第 6 步入口），之后重连；
-/// - Y：连着时 device 报一个 16 条以内的假名册头（`n = 本端 + 15`，声称 19 条，Hub 拿不出）。
+/// - Y：连着时 device 报一个 16 条以内、Hub 扣着不给的名册头（`n = 本端 + 15`，声称 19 条）。这里用真名册头：哈希是编的话，
+///   名册长到那一条时按分叉冻结（`tests/roster_checkpoint.rs` 的 `in_window_fake_head_freezes_on_arrival`），长到之前代价一样。
 ///
 /// 从重连 / 报来那一刻起，三份每一步的 `roster_state()`、`handshake_hold()`、`confirmed()` 都一样（Link 的 `new`、`resume`
 /// 握手闸门只看这三样）：
@@ -771,7 +772,7 @@ fn offline_bogus_head_costs_like_connected_fake_head() {
     net.grow(16);
     let dev = net.dev.fpr();
     let bogus = Head { n: local as u32 + 1000, h: [7; 32] };
-    let fake = Head { n: local as u32 + 15, h: [7; 32] };
+    let held = net.truth.head_at(local as u32 + 15).unwrap();
     let env = sealed_with_head(&net, bogus);
     for give_up_first in [true, false] {
         let mk = || {
@@ -788,7 +789,7 @@ fn offline_bogus_head_costs_like_connected_fake_head() {
         assert!(!x.confirmed() && !e.confirmed(), "断开期间确认了");
         up(&x, 2, local as i64);
         up(&e, 2, local as i64);
-        assert_eq!(y.note_peer_head(&dev, fake).unwrap(), Some(HeadStatus::Ahead));
+        assert_eq!(y.note_peer_head(&dev, held).unwrap(), Some(HeadStatus::Ahead));
         let all = [&x, &e, &y];
         let same = |what: &str| {
             let obs: Vec<_> = all.iter().map(|s| (s.roster_state(), s.handshake_hold(), s.confirmed())).collect();
@@ -816,7 +817,7 @@ fn offline_bogus_head_costs_like_connected_fake_head() {
             }
             assert_eq!(x.note_peer_head(&dev, bogus).unwrap(), Some(HeadStatus::Ahead));
             assert_eq!(node.handle(&inc("n/node-a/cmd", 1, "mac", &env)), Handled::Retry);
-            assert_eq!(y.note_peer_head(&dev, fake).unwrap(), Some(HeadStatus::Ahead));
+            assert_eq!(y.note_peer_head(&dev, held).unwrap(), Some(HeadStatus::Ahead));
             for (s, c) in all.iter().zip(&cur) {
                 up(s, c + 1, local as i64);
             }

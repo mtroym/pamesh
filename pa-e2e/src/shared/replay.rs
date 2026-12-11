@@ -1,9 +1,11 @@
-//! `SharedInner` 名册消息重放（含影子重放）、高水位校验与待落盘记录（落盘本身在 `SharedRoster` 锁外）、对端名册头观测及提案/成员查询。
+//! `SharedInner` 名册消息重放（含影子重放）、高水位校验与待落盘记录（落盘本身在 `SharedRoster` 锁外）、对端名册头观测（检查点见
+//! `super::checkpoint`）及提案/成员查询。
 
 use crate::keys::{Fpr, Kind, short_hex};
 use crate::roster::{Change, Entry, Head, HeadStatus, Rec};
 use crate::session_types::{Event, Incoming, Proposal, ProposalStatus};
 
+use super::checkpoint::Via;
 use super::inner::{PendingOldFormat, SharedInner};
 
 impl SharedInner {
@@ -138,14 +140,25 @@ impl SharedInner {
                 applied = Some(c);
             }
         }
+        self.after_apply(emit);
+        applied
+    }
+
+    /// 主名册（不在影子重放时）处理完名册消息以后的收尾，顺序不能换：核对检查点 → 高水位 → 追平判定。
+    /// - 检查点在高水位之前：第 n 条对不上就冻结，`high_water` 开头就返回，换进来的第 n 条不会落成防回滚高水位（Hub 在更早的
+    ///   位置换的，前面那几条生效时还没有检查点对得上，管不到）；
+    /// - 检查点在追平判定之前：追平判定会按条数清掉等着的名册头，先核对哈希、再按条数算到达。
+    ///
+    /// 名册一次长好几条也照样核对（取出的是位置小于本端条数的全部检查点），枚举模型注入前缀名册时也走这里。
+    pub(crate) fn after_apply(&mut self, emit: &mut dyn FnMut(Event)) {
         if self.welcomed && self.roster_seq >= self.roster_target {
             self.initial_replay_done = true;
             self.flush_pending_old_format(emit);
         }
+        self.verify_checks(emit);
         self.high_water(emit);
         let _ = self.caught_up_with(false, emit);
         self.changes += 1;
-        applied
     }
 
     pub(crate) fn note_peer_head(&mut self, signer: &Fpr, head: Head, emit: &mut dyn FnMut(Event)) -> Option<HeadStatus> {
@@ -168,9 +181,17 @@ impl SharedInner {
                     emit(Event::ForkClaim { evidence: ev });
                 }
             }
-            HeadStatus::Ahead if kind == Kind::Device && self.freeze().is_none() => {
-                let now = self.now();
-                let _ = self.head_ahead(head.n, local, now, "", 0, emit);
+            HeadStatus::Ahead if kind == Kind::Device => {
+                // 先记检查点、再记账：旧格式冻结期间不记账，检查点照记（名册只追加，第 n 条的累积哈希冻结前后不变，和上面
+                // 冻结期间照样判 `Forked` 一致）。这台 device 对同一位置前后报了两个哈希时已经冻结，回 `Forked`，和信封入口
+                // 一致：pa-gate、linkprobe 按返回值记日志，回 `Ahead` 会被记成「报了更新的名册头」
+                if !self.note_check(signer, head, Via::Link, emit) {
+                    return Some(HeadStatus::Forked);
+                }
+                if self.freeze().is_none() {
+                    let now = self.now();
+                    let _ = self.head_ahead(head.n, local, now, "", 0, emit);
+                }
             }
             HeadStatus::Ahead | HeadStatus::Known => {}
         }

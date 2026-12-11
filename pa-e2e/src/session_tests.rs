@@ -1850,6 +1850,32 @@ fn peer_head_ahead_during_old_format_freeze_not_counted() {
     assert_eq!(c.logged("e2e_roster_withheld"), 1);
 }
 
+/// v2.2 格式条目引起的冻结期间，device 经 Link 报的更新名册头不记账（上一个），但检查点照记（`docs/specs/e2e.md` §4.1
+/// 「对端名册头检查点」）：mac 报的位置正好是后来解除冻结的那一条（恢复密钥吊销小偷）落的位置，哈希对不上，那一条生效时按分叉
+/// 冻结。检查点要是跟着记账一起被冻结期间跳过，这里就漏了。冻结期间 Link 按 `Frozen` 拒握手、信封第 0 步也挡住，只有直接调
+/// `note_peer_head` 走得到这里。
+#[test]
+fn peer_head_checkpoint_kept_during_old_format_freeze() {
+    let (mut net, rk) = setup();
+    let thief = id("thief");
+    let tm = thief.member(Kind::Device);
+    net.append_ok("mac", |s| s.propose_add_by_me(tm));
+    let o = old_format_entry(&mut net, "mac", &thief);
+    net.publish("thief", DEFAULT_ROSTER_CONV, o.bytes());
+    net.settle();
+    assert!(net.c("vps").s.frozen().is_some_and(|f| f.contains("v2.2")));
+    let len = net.c("vps").s.roster().unwrap().len();
+    let mac = fpr(&mut net, "mac");
+    let c = net.c("vps");
+    assert_eq!(c.s.note_peer_head(&mac, Head { n: len, h: [7; 32] }), Some(HeadStatus::Ahead));
+    assert_eq!(c.logged("e2e_roster_behind"), 0, "冻结期间不记账");
+    let tf = thief.fpr();
+    net.append_ok("mac", |s| s.propose_recovery_revoke(&rk, tf, true, None));
+    let c = net.c("vps");
+    assert_eq!(c.logged("e2e_roster_old_format_cleared"), 1);
+    assert!(c.s.frozen().is_some_and(|f| f.contains("peer_check")), "{:?}", c.s.frozen());
+}
+
 /// device 报了更新的名册头、
 /// 本地落后以后墙钟往回拨 1 小时（NTP 大步校正、手动改时间、虚拟机恢复）。从看到回拨的那一刻起重新等满 2 分钟就放弃，不多挂
 /// 回拨的那一小时（`pa-gate` 桥接层每秒看一次状态，看到回拨最多晚 1 秒）。信封带来的落后是同一份记账，一起受益。
