@@ -47,6 +47,8 @@ mod service;
 mod types;
 
 #[cfg(test)]
+mod stun_tests;
+#[cfg(test)]
 mod tests;
 
 pub use bridge::hubauth::{HubKey, member_auth, member_auth_v2};
@@ -72,7 +74,9 @@ pub use service::{
     SVC_NODE_EVENTS, SVC_RTC_SIGNAL, SVC_SCREEN_INPUT, SVC_SCREEN_VIEW, SVC_SESSION_ITEMS, SVC_TASK_DISPATCH, SVC_TASK_LIST,
     SVC_TERM_ATTACH, SVC_TERM_INPUT, SVC_TERM_LIST, ServiceId,
 };
+#[cfg(feature = "test-hooks")]
+pub use types::STUN_RESOLVER_FOR_TEST;
 pub use types::{
     DEFAULT_BEHIND_GRACE, DEFAULT_LINK_STUN_SPECS, GateConfig, GateHandler, GateHubMeta, GateHubZone, GateIdentity, GateLinkPath,
-    GateOptions, GatePeerLinkStatus, GateSignaling, resolve_stun_servers,
+    GateOptions, GatePeerLinkStatus, GateSignaling, StunListIntent, resolve_stun_servers, resolve_stun_servers_for_intent,
 };

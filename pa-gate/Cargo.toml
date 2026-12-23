@@ -8,6 +8,10 @@ repository.workspace = true
 publish.workspace = true
 description = "Layer 3 应用安全网关：独占 pa-link 的 LinkHost / LinkNode，内聚名册与信令桥接，按 (net, 本地身份, 服务, 对端) 判策略；不 re-export pa-link"
 
+[features]
+# 只在测试里用：暴露可注入解析动作的 STUN 策略入口，供上层（pamesh）跨 crate 覆盖 daemon→gate 超时边界。
+test-hooks = []
+
 # 依赖全部从根 [workspace.dependencies] 继承（check-arch.py 机检）。
 # pa-link 只在内部用：公开签名里一个都不出现（check-arch.py 机检）。
 [dependencies]

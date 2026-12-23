@@ -38,6 +38,14 @@ fn netcheck_parses_defaults_repeated_stun_and_timeout_without_panic() {
 }
 
 #[test]
+fn netcheck_all_none_is_usage_error() {
+    for flags in [vec!["--stun", "none, NONE"], vec!["--stun", "NONE", "--stun", "none"]] {
+        let cli = Cli::try_parse_from(["pamesh", "netcheck"].into_iter().chain(flags)).unwrap();
+        assert!(matches!(crate::dispatch(cli), Err(crate::error::PameshError::Usage(_))));
+    }
+}
+
+#[test]
 fn core_subcommands_parse_cleanly() {
     for argv in [
         vec!["pamesh", "ping", "--timeout", "10s", "--count", "5", "node-a"],

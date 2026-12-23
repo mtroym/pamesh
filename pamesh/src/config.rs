@@ -378,7 +378,7 @@ url = "wss://hub.example.com:8443/hub"
 [link]
 direct_enabled = true
 quic_bind = "[::]:0"
-# stun = []                     # 空 = 非隧道名册 Hub STUN + 内置 Cloudflare 兜底；["none"] = 禁用 STUN
+# stun = []                     # 空 = 非隧道名册 Hub STUN + 内置 Cloudflare 兜底（默认意图，解析超时保留兜底）；自定义 = 合格的名册 Hub STUN + 自建项（不追加公共兜底）；["none"] = 禁用 STUN
 # excluded_ifaces = []
 # corp_if_allowlist = []
 portmap_enabled = false
@@ -596,13 +596,16 @@ pub fn parse_fpr_hex(raw: &str) -> Result<Fpr, PameshError> {
     Ok(Fpr(arr))
 }
 
-/// 按 STUN 优先链解析最终要传给 `pa_gate::resolve_stun_servers` 的列表：
-/// - `[link].stun` 为 `["none"]` 时返回 `["none"]`（完全不联系第三方）；
-/// - `[link].stun` 显式非空时返回「非隧道名册 Hub STUN + 本机配置」去重并集（不追加 Cloudflare 兜底）；
-/// - `[link].stun` 为空时返回「非隧道名册 Hub STUN + 内置 Cloudflare 兜底」去重并集。
+/// 按 STUN 优先链组装守护进程要交给 `pa-gate` 的规格列表（与 `StunListIntent::from_specs(&config_stun)` 一起交给
+/// `pa_gate::resolve_stun_servers_for_intent`，不能用组装后的列表反推用户意图）：
+/// - `[link].stun` 只含 `"none"` 时返回 `["none"]`（不探测任何 STUN，意图 Disabled）；
+/// - `[link].stun` 显式非空时返回「非隧道名册 Hub STUN + 本机配置」去重并集（不追加 Cloudflare 兜底；意图 Explicit，
+///   `pa-gate` 禁止公共回退）；
+/// - `[link].stun` 为空时返回「非隧道名册 Hub STUN + 内置 Cloudflare 兜底」去重并集；意图仍是 Default，
+///   `pa-gate` 在整次解析 4 秒超时或空结果时保留内置默认兜底。
 pub fn resolve_effective_stun_specs(roster_hub_stuns: &[String], config_stun: &[String]) -> Vec<String> {
     let cleaned_cfg: Vec<String> = config_stun.iter().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
-    if cleaned_cfg.len() == 1 && cleaned_cfg[0].eq_ignore_ascii_case("none") {
+    if !cleaned_cfg.is_empty() && cleaned_cfg.iter().all(|s| s.eq_ignore_ascii_case("none")) {
         return vec!["none".to_owned()];
     }
     let filtered_cfg: Vec<String> = cleaned_cfg.into_iter().filter(|s| !s.eq_ignore_ascii_case("none")).collect();

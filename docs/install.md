@@ -8,7 +8,21 @@
 
 ### 1. 安装
 
-#### 方式 A：使用安装脚本（Alpha 预编译产物）
+#### 从源码安装（当前预览版）
+
+在 Linux 或 macOS 上安装 stable Rust（最低版本见根目录 `Cargo.toml` 的 `rust-version`）。以下命令将程序安装到当前用户的 `~/.local/bin`。
+
+```bash
+git clone https://github.com/mtroym/pamesh.git
+cd pamesh
+cargo install --locked --path pamesh --root "$HOME/.local"
+export PATH="$HOME/.local/bin:$PATH"
+pamesh --version
+```
+
+#### 预编译包安装脚本（尚未发布）
+
+目前没有可下载的预编译包。等 [GitHub Releases](https://github.com/mtroym/pamesh/releases) 提供对应平台的 `alpha` 产物后，再使用以下命令。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mtroym/pamesh/main/scripts/install.sh | bash
@@ -21,15 +35,6 @@ curl -fsSL https://raw.githubusercontent.com/mtroym/pamesh/main/scripts/install.
 - `--dir <path>`：安装目录（默认 `~/.local/bin`）。
 
 > 首次安装仅依赖 GitHub HTTPS 证书保证二进制未被篡改；安装完成后，后续升级请使用 `pamesh upgrade`（强制校验发布方 Ed25519 签名清单与 SHA-256 摘要，并保留防降级棘轮）。
-
-#### 方式 B：从源码构建
-
-需要满足根 `Cargo.toml` 中 `rust-version` 要求的 stable Rust：
-
-```bash
-cargo build --release -p pamesh
-# 产物位于 target/release/pamesh
-```
 
 ---
 
@@ -68,7 +73,7 @@ pamesh config validate
    ```
 
    > **安全与运维提示**：
-   > - 未传 `--recovery-key-out` 时，首次创世会把离线恢复密钥打印到交互终端，后续可用 `--recovery-key-file <0600 文件>` 在自动化脚本中签名。
+   > - 未传 `--recovery-key-out` 时，首次创世只把离线恢复密钥输出到专用交互终端（`/dev/tty`，普通文本与 `--json` 模式一致）；程序不会把密钥写入 stdout、stderr 或日志。即使重定向 stdout，控制终端的录制也能捕获密钥或一次性配对码，请使用不录制的会话。没有可用的交互终端时命令会在创建或更改身份前拒绝；自动化脚本请显式传 `--recovery-key-out <0600 文件>`，后续用 `--recovery-key-file <0600 文件>` 签名。
    > - 创世指定的 **home Hub 不可静默迁移**——它承载永久的名册主链。请将 home Hub 部署在长期在线的主机上，并定期备份 Hub 数据目录（尤其是 `hub.db`）。
 
 3. 为本机或远端节点申请加入名册（未指定 `--dir` 时 `--kind node` 自动落盘到 `<state_dir>/node`）：
@@ -80,6 +85,8 @@ pamesh config validate
    # 在管理设备粘贴一次性配对码并确认：
    pamesh pair accept --as node
    ```
+
+   > `pair join` 的一次性配对码同样只输出到专用交互终端，没有可用终端时会在创建身份前拒绝；`pair accept` 在实际读取 stdin 的终端上关闭回显，关闭失败即停止读取，正常退出或出错时恢复原终端状态。`pair join` 需要交互终端来输出配对码；读取密钥的命令在自动化或非交互环境中请改用 `--recovery-key-file <0600 文件>`。
 
 4. 查看名册与导出快照：
 
@@ -137,13 +144,20 @@ pamesh ping <peer_cid>
 
 ### 5. STUN 解析链与第三方隐私控制
 
-守护进程在启用 `[link].direct_enabled = true` 时，按如下顺序组装 STUN 服务器列表：
+守护进程在启用 `[link].direct_enabled = true` 时，按如下顺序组装并解析 STUN 服务器：
 
 1. `[link].stun = ["none"]`：立即关闭全部 STUN 查询，完全不联系第三方与名册 Hub 的 STUN（仅用本地主机候选与 Hub 中继）。
-2. `[link].stun` 为非空列表：取**「非隧道/非 overlay 名册 Hub 的 STUN + `[link].stun`」**并集，不再追加内置 Cloudflare 兜底。
-3. `[link].stun` 为空列表 `[]`（默认）：取**「非隧道/非 overlay 名册 Hub 的 STUN + 内置 Cloudflare STUN 兜底」**并集。
+2. 指定自建服务器时，先用符合条件的名册 Hub STUN，再追加本机配置，禁止隐式公共回退。名册仍可能包含第三方地址，请核对这些地址。单个域名解析失败、无结果或解析地址落在 `198.18.0.0/15`（fake-ip）、走分流 VPN 时，只丢弃失败项或被过滤的地址。**整次解析超时（4 秒）会丢弃所有地址，包括有效字面量**，与全部失败一样不产生 `srflx` 候选。
+3. 留空（默认 `[]`）时，先用符合条件的名册 Hub STUN，再追加内置 Cloudflare IPv4、IPv6 字面量。整次解析超时或结果为空时直接使用这两个默认地址。
 
-凡在 `[[hub]]` 设置 `disable_stun = true`、仅配置回环 `ws://` 路由、或名册中仅记录 `.invalid` 占位域名的 Hub，均自动跳过其名册自带的 STUN（避免经 TCP 隧道接入时无意义的 UDP 探测）。
+解析器按逗号分隔，去掉每项首尾空白，空白本身不能分隔地址。正常完成时按出现顺序去重，只保留前 8 个地址。名册已有 7 个不同地址时，排在后面的两个新字面量只能保留一个，已有 8 个时都可能被截掉。
+
+本机配置了对应 `[[hub]]` 时，`disable_stun = true` 或全部路由都是回环 `ws://`的 Hub 不提供名册 STUN。没有对应配置时，跳过地址全部为 `invalid` 或 `.invalid` 占位地址的 Hub。
+
+其他入口的边界：
+
+- `pamesh netcheck`：不传 `--stun` 时默认探测内置的 Cloudflare 公共 STUN 这一对；显式传 `--stun` 时按上面的显式列表规则，解析失败不回退公共地址；重复传参或逗号分隔后只含 `none` 时按用法错误拒绝，混合列表忽略 `none`。严格内网不要用默认探测，需要诊断时显式指定自建 STUN 地址。
+- 直接调用库：`pa_gate::resolve_stun_servers` 收到空列表时使用内置默认列表（Cloudflare 这一对，允许兜底），收到非空显式列表时禁止公共回退，只含 `none` 时返回空；显式列表全部失败或整次解析超时（4 秒）返回空。需要按实际用户意图区分默认/显式时用 `pa_gate::resolve_stun_servers_for_intent` 加 `StunListIntent`：默认意图即使有效列表非空，4 秒超时或空结果也保留内置兜底；显式意图永不回退；`none` 禁用。直接使用库而不调用这些解析器时，`pa_gate::GateOptions` 的 `stun_servers` 默认为空，不会联系任何 STUN 服务器。
 
 ---
 
@@ -170,7 +184,21 @@ pamesh ping <peer_cid>
 
 ### 1. Installation
 
-#### Option A: Installer script (alpha prebuilt binaries)
+#### Install from source (current preview)
+
+On Linux or macOS, install stable Rust (minimum version in the workspace `Cargo.toml`). These commands install the binary into `~/.local/bin` for the current user.
+
+```bash
+git clone https://github.com/mtroym/pamesh.git
+cd pamesh
+cargo install --locked --path pamesh --root "$HOME/.local"
+export PATH="$HOME/.local/bin:$PATH"
+pamesh --version
+```
+
+#### Installer for prebuilt binaries (not yet available)
+
+Use this command only once [GitHub Releases](https://github.com/mtroym/pamesh/releases) provides an `alpha` build for your platform.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/mtroym/pamesh/main/scripts/install.sh | bash
@@ -183,15 +211,6 @@ Supported flags (pass `--dry-run` first to inspect the resolved target and URLs)
 - `--dir <path>`: destination directory (default `~/.local/bin`).
 
 > The initial install relies on GitHub HTTPS transport security. Once installed, use `pamesh upgrade` for subsequent updates, which enforces Ed25519-signed release manifests, SHA-256 verification, and anti-downgrade ratchet state.
-
-#### Option B: Build from source
-
-Requires stable Rust matching `rust-version` in the workspace `Cargo.toml`:
-
-```bash
-cargo build --release -p pamesh
-# Binary at target/release/pamesh
-```
 
 ---
 
@@ -229,7 +248,7 @@ Under `<state_dir>` (default `$XDG_DATA_HOME/pamesh`, `~/.local/share/pamesh` on
    ```
 
    > **Important**:
-   > - If `--recovery-key-out` is omitted, `init` prints the offline recovery key to an interactive terminal once; later management commands accept `--recovery-key-file <0600 file>`.
+   > - If `--recovery-key-out` is omitted, `init` writes the offline recovery key only to the dedicated interactive terminal (`/dev/tty`, identically in text and `--json` modes). The CLI keeps the key out of stdout, stderr and application logs. A recording of the controlling terminal can capture keys and pairing codes even if stdout is redirected. Use an unrecorded session. Without a usable interactive terminal the command refuses before creating or changing an identity; for automation pass `--recovery-key-out <0600 file>` explicitly and later sign with `--recovery-key-file <0600 file>`.
    > - The genesis **home Hub is permanent and cannot be silently migrated**. Deploy it on an always-on host and back up `hub.db` regularly.
 
 3. Enroll a daemon node (omitting `--dir` with `--kind node` writes into `<state_dir>/node`):
@@ -241,6 +260,8 @@ Under `<state_dir>` (default `$XDG_DATA_HOME/pamesh`, `~/.local/share/pamesh` on
    # On your management device, paste the one-time pairing code:
    pamesh pair accept --as node
    ```
+
+   > `pair join` also writes its one-time pairing code only to the dedicated interactive terminal and refuses before creating an identity when no terminal is available. `pair accept` disables echo on the terminal it actually reads stdin from, stops reading if that fails, and restores the original terminal state on normal exit or error. `pair join` requires an interactive terminal for its pairing code; commands that read secrets can use `--recovery-key-file <0600 file>` in automation or non-interactive environments.
 
 4. Inspect roster state at any time:
 
@@ -306,13 +327,20 @@ pamesh ping <peer_cid>
 
 ### 5. STUN Chain & Third-Party Privacy
 
-When `[link].direct_enabled = true`, `pamesh daemon` builds STUN servers as follows:
+When `[link].direct_enabled = true`, `pamesh daemon` assembles and resolves STUN servers as follows:
 
 1. `[link].stun = ["none"]`: disables STUN completely (zero third-party or Hub STUN packets).
-2. Non-empty `[link].stun`: union of `[non-tunnel roster Hub STUNs + [link].stun]`, with **no** third-party Cloudflare fallback added.
-3. Empty `[link].stun = []` (default): union of `[non-tunnel roster Hub STUNs + built-in Cloudflare fallback]`.
+2. With custom servers, the daemon appends the configured list after eligible roster Hub STUN entries and disables implicit public fallback. Check the roster for third-party endpoints. DNS failures, empty answers, fake IPs (`198.18.0.0/15`) and DNS results routed through a split-tunnel VPN only remove the affected entries. **A four-second overall timeout discards all addresses, including valid literals.** As with total failure, there are no `srflx` candidates.
+3. With an empty list (the default `[]`), the daemon appends the built-in Cloudflare IPv4 and IPv6 literals after eligible roster Hub STUN entries. An overall timeout or empty result returns the built-in pair directly.
 
-Hubs configured with `disable_stun = true`, loopback-only `ws://` routes, or `.invalid` placeholder roster addresses are automatically excluded from roster STUN collection.
+The resolver splits entries on commas and trims surrounding whitespace. Whitespace alone does not separate entries. A completed resolution keeps the first eight distinct addresses in order. Seven distinct roster addresses leave room for only one new literal. Eight can displace both defaults.
+
+For a locally configured `[[hub]]`, the daemon skips roster STUN when `disable_stun = true` or all routes are loopback `ws://` URLs. For a Hub without local configuration it skips roster STUN when all addresses are `invalid` or `.invalid` placeholders.
+
+Boundaries of other entry points:
+
+- `pamesh netcheck`: without `--stun` it probes the built-in Cloudflare pair by default; an explicit `--stun` list follows the explicit-list rule above and does not fall back to public STUN; an all-`none` list is a usage error across repeated flags and comma-separated entries. Mixed lists ignore `none`. Do not use the default probe on strict intranets; pass your own STUN server explicitly when diagnosing.
+- Direct library use: `pa_gate::resolve_stun_servers` given an empty list uses the built-in default list (the Cloudflare pair, fallback allowed); a non-empty explicit list forbids public fallback; a list containing only `none` returns empty; an explicit list that fails to resolve or times out after 4 seconds returns empty. To distinguish actual user intent from a non-empty assembled list, use `pa_gate::resolve_stun_servers_for_intent` with `StunListIntent`: the default intent keeps the built-in fallback on a 4-second timeout or empty result even with non-empty specs, the explicit intent never falls back, and `none` stays disabled. When using the library without calling these resolvers, `pa_gate::GateOptions::stun_servers` is empty by default and no STUN server is contacted.
 
 ---
 

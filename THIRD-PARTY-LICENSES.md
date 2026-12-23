@@ -4,7 +4,7 @@
 （含开发依赖、所有平台），比实际编进二进制的多。编进发布二进制的那部分依赖，许可证全文和版权声明见
 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt)，发布时随二进制一起附上。
 
-共 281 个包。
+共 282 个包。
 
 | 包 | 版本 | 许可证 | 仓库 |
 |---|---|---|---|
@@ -210,6 +210,7 @@
 | sha2 | 0.10.9 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes |
 | sha2 | 0.11.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes |
 | shlex | 2.0.1 | MIT OR Apache-2.0 | https://github.com/comex/rust-shlex |
+| signal-hook | 0.4.6 | MIT OR Apache-2.0 | https://github.com/vorner/signal-hook |
 | signal-hook-registry | 1.4.8 | MIT OR Apache-2.0 | https://github.com/vorner/signal-hook |
 | signature | 3.0.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/traits |
 | slab | 0.4.12 | MIT | https://github.com/tokio-rs/slab |

@@ -21,7 +21,7 @@ pub mod netcheck;
 pub mod paths;
 
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -35,7 +35,7 @@ use tokio_util::sync::CancellationToken;
 use crate::cert::{CertGenOpts, cert_pin_from_pem_file, generate_self_signed};
 use crate::cli::{CertCmd, Cli, Cmd, ConfigCmd};
 use crate::config::PameshConfig;
-use crate::error::PameshError;
+use crate::error::{PameshError, PameshResult};
 use crate::mgmt::fs_io::CliIo;
 use crate::netcheck::{NetcheckOpts, open_probe_out, render_summary, resolve_bind_if_arg, resolve_stun_list, run_netcheck};
 use crate::paths::default_config_path;
@@ -127,6 +127,7 @@ fn run_ping_cli(args: cli::PingArgs, common: &cli_mgmt::CommonOpts) -> Result<Ex
     Ok(ExitCode::SUCCESS)
 }
 
+/// 命令是否会隐式输出恢复密钥或一次性配对码（未显式指定受控导出文件）。
 pub(crate) fn emits_secret_to_stream(cmd: &Cmd) -> bool {
     match cmd {
         Cmd::Init(a) => a.recovery_key_out.is_none(),
@@ -137,20 +138,22 @@ pub(crate) fn emits_secret_to_stream(cmd: &Cmd) -> bool {
     }
 }
 
+const SECRET_TTY_REQUIRED: &str = "没有可用的交互终端（/dev/tty）来安全显示恢复密钥或一次性配对码，已拒绝隐式秘密输出且未创建或更改身份；init / recover rotate / person add 请显式指定 --recovery-key-out <0600 文件路径>（不支持该选项的组合只能在交互终端运行），pair join 请在交互终端中运行";
+
+/// 打开专用交互终端用于输出秘密。普通文本和 `--json` 模式共用；无可用终端时在创建或更改身份前拒绝。
+fn open_secret_terminal() -> PameshResult<File> {
+    let tty = OpenOptions::new().write(true).open("/dev/tty").map_err(|_| PameshError::InvalidArg(SECRET_TTY_REQUIRED.into()))?;
+    if !tty.is_terminal() {
+        return Err(PameshError::InvalidArg(SECRET_TTY_REQUIRED.into()));
+    }
+    Ok(tty)
+}
+
 fn run_mgmt_cli(cli: Cli) -> Result<ExitCode, PameshError> {
     log::install_from_env(cli.common.verbose, false);
-    let mut secret_writer: Box<dyn Write + Send> = if cli.common.json && emits_secret_to_stream(&cli.cmd) {
-        match OpenOptions::new().write(true).open("/dev/tty") {
-            Ok(tty) => Box::new(tty),
-            Err(_) => {
-                return Err(PameshError::InvalidArg(
-                    "无交互终端时启用 --json 会将恢复密钥或一次性配对码混入 JSON 输出；init/recover/person 请指定 --recovery-key-out <0600文件路径>，pair join 请交互运行或移除 --json".into(),
-                ));
-            }
-        }
-    } else {
-        Box::new(io::stdout())
-    };
+    // 文本与 --json 都只把隐式秘密写专用交互终端，控制终端本身的录制仍能捕获秘密。
+    let mut secret_writer: Box<dyn Write + Send> =
+        if emits_secret_to_stream(&cli.cmd) { Box::new(open_secret_terminal()?) } else { Box::new(io::stdout()) };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -162,6 +165,9 @@ fn run_mgmt_cli(cli: Cli) -> Result<ExitCode, PameshError> {
     let mut stderr_writer = io::stderr();
     let stdin_is_tty = stdin_raw.is_terminal();
     let stdout_is_tty = stdout_writer.is_terminal();
+    if stdin_is_tty {
+        mgmt::fs_io::install_tty_interrupt()?;
+    }
 
     let mut cli_io = CliIo {
         stdin: &mut stdin_raw,

@@ -9,7 +9,7 @@ use pa_client::Token;
 use pa_e2e::{HubRecord, MemberConfig, MemberSession, SharedRoster, SharedRosterConfig};
 use pa_gate::{
     Gate, GateChannel, GateConfig, GateError, GateHandler, GateHubZone, GateIdentity, GateLinkPath, GateNode, GateOptions,
-    GatePeerLinkStatus, GateRequest, PersonDirectory, ServiceId,
+    GatePeerLinkStatus, GateRequest, PersonDirectory, ServiceId, StunListIntent,
 };
 use pa_proto::cli_meta::CliMeta;
 use pa_proto::hub::hub_zone_or_unknown;
@@ -125,12 +125,14 @@ pub struct MemberRuntime {
 ///
 /// 规则：
 /// - `direct_enabled == false`：返回空（不问 STUN）；
-/// - `[link].stun == ["none"]`：返回空（显式禁用 STUN）；
-/// - 非隧道/非 overlay（未设 `disable_stun` 且地址非纯回环/占位域）名册 Hub 的 `stun` 作为第一级，与配置并集。
+/// - 非隧道/非 overlay（未设 `disable_stun` 且地址非纯回环/占位域）名册 Hub 的 `stun` 作为第一级，与配置并集；
+/// - 调用 `pa-gate` 时带上从用户原始 `[link].stun` 判定的意图：用户留空走默认意图，即使拼出非空有效列表，
+///   名册 DNS 解析超时或空结果仍回落到内置默认兜底；显式非空配置走显式意图，禁止公共回退；`none` 直接禁用。
 pub async fn resolve_daemon_stun_servers(cfg: &PameshConfig, roster_hubs: &[HubRecord]) -> Vec<SocketAddr> {
     if !cfg.link.direct_enabled {
         return Vec::new();
     }
+    let intent = StunListIntent::from_specs(&cfg.link.stun);
     let cfg_by_id: HashMap<&str, &HubConfig> = cfg.hub.iter().map(|h| (h.id.as_str(), h)).collect();
     let mut roster_stuns = Vec::new();
     for hr in roster_hubs {
@@ -144,8 +146,8 @@ pub async fn resolve_daemon_stun_servers(cfg: &PameshConfig, roster_hubs: &[HubR
         }
         roster_stuns.extend(hr.stun.iter().cloned());
     }
-    let effective = resolve_effective_stun_specs(&roster_stuns, &cfg.link.stun);
-    pa_gate::resolve_stun_servers(&effective).await
+    let specs = resolve_effective_stun_specs(&roster_stuns, &cfg.link.stun);
+    pa_gate::resolve_stun_servers_for_intent(&specs, intent).await
 }
 
 impl MemberRuntime {
@@ -820,3 +822,7 @@ fn select_primary_hub_index(endpoints: &[EndpointSpec], meta: Option<&CliMeta>, 
     }
     0
 }
+
+#[cfg(test)]
+#[path = "runtime_tests.rs"]
+mod tests;

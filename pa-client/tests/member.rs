@@ -120,6 +120,8 @@ async fn member_session_relay_and_revoke() {
         let (n1, n2) = (Identity::generate("n1").unwrap(), Identity::generate("n2").unwrap());
         let (f1, f2) = (n1.fpr(), n2.fpr());
         let mut net = Net::start(&[&n1, &n2]).await;
+        // publish 只保证排队。等创世和两次添加都生效，避免 PAR1 在名册尚空时退回令牌会话并一直保持连接。
+        net.roster_len(3).await;
         let (a, _sa) = net.member(n1);
         let (b, _sb) = net.member(n2);
         wait_for("两边都连上", Duration::from_secs(10), || a.current().is_some() && b.current().is_some()).await;

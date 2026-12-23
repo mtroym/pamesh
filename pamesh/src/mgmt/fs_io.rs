@@ -1,17 +1,22 @@
 //! 文件系统安全原语与受控 CLI 输入输出封装。
 //!
 //! 目录 `0700`、敏感文件 `O_NOFOLLOW | O_NONBLOCK` + `fstat` `0600` 校验及原子写入全部委托 [`pa_fs_sec`]；
-//! 恢复密钥与一次性配对码仅通过 `CliIo::secret_out` 输出，绝不落盘或写入日志。
+//! 恢复密钥与一次性配对码仅通过 `CliIo::secret_out` 输出（生产绑定专用交互终端 `/dev/tty`），绝不落盘或写入日志；
+//! 敏感交互输入在真正读取 stdin 的终端上保存、关闭并恢复回显，失败即拒绝读取。
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::sync::Mutex;
 
 use pa_client::Token;
 use pa_e2e::{Entry, Identity, RecoveryKey};
 use pa_proto::cli_meta::FILE_CLI_META;
+use rustix::io::retry_on_intr;
+use rustix::termios::{LocalModes, OptionalActions, QueueSelector, Termios, tcflush, tcgetattr, tcsetattr};
+use signal_hook::consts::SIGINT;
 use zeroize::Zeroizing;
 
 use crate::error::{PameshError, PameshResult};
@@ -23,49 +28,190 @@ pub const MAX_META_FILE_BYTES: u64 = 256 << 10;
 /// 离线 `init --offline` 暂存的公开无密创世条目文件名（连上空 Hub 后自动补发并清理）。
 pub const FILE_PENDING_GENESIS: &str = "genesis.bin";
 
-/// TTY 无回显 RAII 守卫：经 `/dev/tty` 调用 `stty -echo`，退出作用域时恢复回显并补换行。
-struct TtyNoEchoGuard<'a> {
-    active: bool,
-    stderr: &'a mut (dyn Write + Send),
+/// 敏感输入终端的回显控制：在真正读取 stdin 的终端上保存完整状态、关闭回显并在退出时恢复。
+trait TtyEchoControl {
+    /// 保存当前终端状态并关闭回显；失败时调用方不得继续读取敏感输入。
+    fn disable(&mut self) -> PameshResult<()>;
+    /// 恢复到 [`Self::disable`] 保存的状态（可重复调用；无状态时为空操作）。
+    fn restore(&mut self) -> PameshResult<()>;
 }
 
-impl<'a> TtyNoEchoGuard<'a> {
-    fn acquire(is_tty: bool, stderr: &'a mut (dyn Write + Send)) -> Self {
-        let active = is_tty && set_tty_echo(false);
-        Self { active, stderr }
+// stdin 可能和控制终端不同。复制实际输入 fd，避免恢复时重新打开 /dev/tty 或使用已被替换的 stdin。
+// 只在切换终端状态时持锁；读输入可能无限阻塞，必须允许中断线程独立恢复。
+static ACTIVE_TTY: Mutex<Option<(OwnedFd, Termios)>> = Mutex::new(None);
+
+/// 仅由交互式管理命令安装，持续到进程退出。信号处理器只发通知，终端操作在普通线程完成。
+pub(crate) fn install_tty_interrupt() -> PameshResult<()> {
+    let mut signals = signal_hook::iterator::Signals::new([SIGINT])?;
+    std::thread::Builder::new().name("tty-interrupt".into()).spawn(move || {
+        if signals.forever().next().is_some() {
+            let tty = ACTIVE_TTY.lock();
+            if let Ok(Some((fd, saved))) = tty.as_deref() {
+                // 控制终端的 Ctrl+C 不会清掉另一台输入终端上尚未提交的半行秘密。
+                let _ = retry_on_intr(|| tcflush(fd, QueueSelector::IFlush));
+                let _ = retry_on_intr(|| tcsetattr(fd, OptionalActions::Now, saved));
+            }
+            // 持锁直到按 SIGINT 退出，防止恢复与下一次关闭回显交错。
+            let _ = signal_hook::low_level::emulate_default_handler(SIGINT);
+            std::process::exit(130);
+        }
+    })?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct StdinEchoControl {
+    active: bool,
+}
+
+impl TtyEchoControl for StdinEchoControl {
+    fn disable(&mut self) -> PameshResult<()> {
+        let mut tty = ACTIVE_TTY.lock().map_err(|_| PameshError::Input("输入终端状态锁中毒".into()))?;
+        if tty.is_some() {
+            return Err(PameshError::Input("输入终端已被占用".into()));
+        }
+        let fd = io::stdin().as_fd().try_clone_to_owned()?;
+        let saved = retry_on_intr(|| tcgetattr(&fd)).map_err(|_| PameshError::Input("无法读取当前输入终端的回显状态".into()))?;
+        let mut hidden = saved.clone();
+        let mask = LocalModes::ECHO | LocalModes::ECHONL;
+        hidden.local_modes.remove(mask);
+        let (fd, _) = tty.insert((fd, saved));
+        let fd = &*fd;
+        self.active = true;
+        if retry_on_intr(|| tcsetattr(fd, OptionalActions::Now, &hidden)).is_err()
+            || !retry_on_intr(|| tcgetattr(fd)).is_ok_and(|actual| !actual.local_modes.intersects(mask))
+        {
+            return Err(PameshError::Input("无法关闭当前输入终端的回显，已拒绝读取敏感输入".into()));
+        }
+        Ok(())
+    }
+
+    fn restore(&mut self) -> PameshResult<()> {
+        if !self.active {
+            return Ok(());
+        }
+        let mut tty = ACTIVE_TTY.lock().map_err(|_| PameshError::Input("输入终端状态锁中毒".into()))?;
+        if let Some((fd, saved)) = tty.as_ref() {
+            retry_on_intr(|| tcsetattr(fd, OptionalActions::Now, saved))
+                .map_err(|_| PameshError::Input("无法恢复当前输入终端的回显状态，请手动运行 stty echo 或重置终端".into()))?;
+        }
+        *tty = None;
+        self.active = false;
+        Ok(())
     }
 }
 
-impl Drop for TtyNoEchoGuard<'_> {
+impl Drop for StdinEchoControl {
+    fn drop(&mut self) {
+        let _ = self.restore();
+    }
+}
+
+/// TTY 无回显 RAII 守卫：进入作用域时在实际输入终端上关闭回显，正常退出或出错时恢复完整原状态并补换行。
+struct TtyNoEchoGuard<'a, C: TtyEchoControl + ?Sized> {
+    control: &'a mut C,
+    stderr: &'a mut (dyn Write + Send),
+    active: bool,
+}
+
+impl<'a, C: TtyEchoControl + ?Sized> TtyNoEchoGuard<'a, C> {
+    fn acquire(stdin_is_tty: bool, control: &'a mut C, stderr: &'a mut (dyn Write + Send)) -> PameshResult<Self> {
+        if stdin_is_tty && let Err(e) = control.disable() {
+            let _ = control.restore();
+            return Err(e);
+        }
+        Ok(Self { control, stderr, active: stdin_is_tty })
+    }
+
+    fn prompt(&mut self, prompt: &str) {
+        if self.active && !prompt.is_empty() {
+            let _ = write!(self.stderr, "{prompt}");
+            let _ = self.stderr.flush();
+        }
+    }
+
+    fn release(mut self) -> PameshResult<()> {
+        let mut res = Ok(());
+        if self.active {
+            self.active = false;
+            res = self.control.restore();
+            let _ = writeln!(self.stderr);
+            let _ = self.stderr.flush();
+        }
+        res
+    }
+}
+
+impl<C: TtyEchoControl + ?Sized> Drop for TtyNoEchoGuard<'_, C> {
     fn drop(&mut self) {
         if self.active {
-            let _ = set_tty_echo(true);
+            self.active = false;
+            let _ = self.control.restore();
             let _ = writeln!(self.stderr);
             let _ = self.stderr.flush();
         }
     }
 }
 
-fn set_tty_echo(enable: bool) -> bool {
-    let Ok(tty) = OpenOptions::new().read(true).write(true).open("/dev/tty") else {
-        return false;
-    };
-    let flag = if enable { "echo" } else { "-echo" };
-    for bin in ["/bin/stty", "/usr/bin/stty"] {
-        if let Ok(tty_dup) = tty.try_clone()
-            && Command::new(bin)
-                .env_clear()
-                .arg(flag)
-                .stdin(tty_dup)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        {
-            return true;
-        }
+/// 非终端 stdin（管道/文件）无需终端回显控制。
+struct NoopEchoControl;
+
+impl TtyEchoControl for NoopEchoControl {
+    fn disable(&mut self) -> PameshResult<()> {
+        Ok(())
     }
-    false
+
+    fn restore(&mut self) -> PameshResult<()> {
+        Ok(())
+    }
+}
+
+fn read_secret_with<C: TtyEchoControl + ?Sized>(
+    stdin: &mut (dyn Read + Send),
+    stderr: &mut (dyn Write + Send),
+    stdin_is_tty: bool,
+    prompt: &str,
+    control: &mut C,
+) -> PameshResult<Zeroizing<String>> {
+    let mut guard = TtyNoEchoGuard::acquire(stdin_is_tty, control, stderr)?;
+    guard.prompt(prompt);
+    let read_res = (|| -> PameshResult<Zeroizing<String>> {
+        let max_cap = MAX_SECRET_FILE_BYTES as usize;
+        let mut raw = Zeroizing::new(Vec::<u8>::with_capacity(max_cap));
+        let mut byte = Zeroizing::new([0u8; 1]);
+        let mut saw_any = false;
+        loop {
+            let n = stdin.read(&mut byte[..]).map_err(|e| PameshError::Input(format!("标准输入读不到: {e}")))?;
+            if n == 0 {
+                if !saw_any {
+                    return Err(PameshError::Input("标准输入已结束（EOF）".into()));
+                }
+                break;
+            }
+            saw_any = true;
+            if byte[0] == b'\n' {
+                break;
+            }
+            if byte[0] == b'\r' {
+                continue;
+            }
+            if raw.len() >= max_cap {
+                return Err(PameshError::Input(format!("敏感输入超过 {max_cap} 字节安全上限")));
+            }
+            raw.push(byte[0]);
+        }
+        let text = std::str::from_utf8(&raw).map_err(|_| PameshError::Input("敏感输入包含非 UTF-8 字节".into()))?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(PameshError::Input("输入为空".into()));
+        }
+        let mut out = Zeroizing::new(String::with_capacity(trimmed.len()));
+        out.push_str(trimmed);
+        Ok(out)
+    })();
+    let restore_res = guard.release();
+    restore_res?;
+    read_res
 }
 
 /// 受控 CLI I/O 句柄：显式隔离普通输出、诊断日志与一次性恢复密钥输出流。
@@ -73,9 +219,10 @@ pub struct CliIo<'a> {
     pub stdin: &'a mut (dyn Read + Send),
     pub stdout: &'a mut (dyn Write + Send),
     pub stderr: &'a mut (dyn Write + Send),
-    /// 恢复密钥的唯一输出通道（终端走 stdout，测试可单独注入以验证零落盘、零日志泄露）。
+    /// 恢复密钥与配对码的唯一输出通道（生产由 `run_mgmt_cli` 绑定专用交互终端 `/dev/tty`；测试可单独注入）。
     pub secret_out: &'a mut (dyn Write + Send),
     pub stdin_is_tty: bool,
+    /// 普通 stdout 是否为终端；秘密输出已与 stdout 隔离，不再据此提示秘密落点。
     pub stdout_is_tty: bool,
 }
 
@@ -114,47 +261,16 @@ impl<'a> CliIo<'a> {
         Ok(s.trim().to_owned())
     }
 
-    /// 读取一行敏感输入（恢复密钥或配对码）：固定预分配上限 4096B，TTY 下自动关闭回显。
+    /// 读取一行敏感输入（恢复密钥或配对码）：固定预分配上限 4096B。
+    /// stdin 是终端时在其自身终端上保存并关闭回显，关闭失败即拒绝读取，退出时恢复原状态。
     pub fn read_secret(&mut self, prompt: &str) -> PameshResult<Zeroizing<String>> {
-        if self.stdin_is_tty && !prompt.is_empty() {
-            let _ = write!(self.stderr, "{prompt}");
-            let _ = self.stderr.flush();
+        if self.stdin_is_tty {
+            let mut control = StdinEchoControl::default();
+            read_secret_with(self.stdin, self.stderr, true, prompt, &mut control)
+        } else {
+            let mut control = NoopEchoControl;
+            read_secret_with(self.stdin, self.stderr, false, prompt, &mut control)
         }
-        let max_cap = MAX_SECRET_FILE_BYTES as usize;
-        let mut raw = Zeroizing::new(Vec::<u8>::with_capacity(max_cap));
-        let mut byte = Zeroizing::new([0u8; 1]);
-        let mut saw_any = false;
-        {
-            let _no_echo = TtyNoEchoGuard::acquire(self.stdin_is_tty, self.stderr);
-            loop {
-                let n = self.stdin.read(&mut byte[..]).map_err(|e| PameshError::Input(format!("标准输入读不到: {e}")))?;
-                if n == 0 {
-                    if !saw_any {
-                        return Err(PameshError::Input("标准输入已结束（EOF）".into()));
-                    }
-                    break;
-                }
-                saw_any = true;
-                if byte[0] == b'\n' {
-                    break;
-                }
-                if byte[0] == b'\r' {
-                    continue;
-                }
-                if raw.len() >= max_cap {
-                    return Err(PameshError::Input(format!("敏感输入超过 {max_cap} 字节安全上限")));
-                }
-                raw.push(byte[0]);
-            }
-        }
-        let text = std::str::from_utf8(&raw).map_err(|_| PameshError::Input("敏感输入包含非 UTF-8 字节".into()))?;
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return Err(PameshError::Input("输入为空".into()));
-        }
-        let mut out = Zeroizing::new(String::with_capacity(trimmed.len()));
-        out.push_str(trimmed);
-        Ok(out)
     }
 
     /// 普通交互确认；`auto_yes == true` 时跳过提示。
@@ -184,9 +300,6 @@ impl<'a> CliIo<'a> {
             *text
         )?;
         self.secret_out.flush()?;
-        if !self.stdout_is_tty {
-            let _ = writeln!(self.stderr, "注意：输出目标不是终端，密钥已写入重定向流（文件/管道）。妥善保存后请立即清除副本。");
-        }
         Ok(())
     }
 
@@ -197,9 +310,6 @@ impl<'a> CliIo<'a> {
             "请在已配对设备上运行 `pamesh pair accept` 并粘贴以下一次性配对码（有效期 {ttl}，勿发到聊天群）：\n\n{code_text}\n\n本机指纹：{fpr_short}（cid={cid}，申请={kind}）。"
         )?;
         self.secret_out.flush()?;
-        if !self.stdout_is_tty {
-            let _ = writeln!(self.stderr, "注意：配对码已输出至隔离流，正在等待已配对设备确认加入…");
-        }
         Ok(())
     }
 }
@@ -453,3 +563,7 @@ pub fn sanitize_display(raw: &str) -> String {
         })
         .collect()
 }
+
+#[cfg(test)]
+#[path = "fs_io_tests.rs"]
+mod fs_io_tests;

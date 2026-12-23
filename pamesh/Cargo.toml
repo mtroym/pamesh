@@ -33,8 +33,10 @@ pamesh-runtime = { workspace = true }
 pem = { workspace = true }
 rand = { workspace = true }
 rcgen = { workspace = true, features = ["pem"] }
+rustix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+signal-hook = { workspace = true }
 socket2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
@@ -45,6 +47,9 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 base64 = { workspace = true }
+libc = { workspace = true }
+# 测试里通过 pa-gate 的测试钩子注入 STUN 解析动作，覆盖 daemon→gate 默认/显式/禁用的超时边界。
+pa-gate = { workspace = true, features = ["test-hooks"] }
 pa-fs-sec = { workspace = true, features = ["test-support"] }
 sha2 = { workspace = true }
 tempfile = { workspace = true }

@@ -274,3 +274,12 @@ QUIC、STUN、打洞包共用一个 UDP 套接字（§1），收包时按签名�
 - **休眠唤醒**（`pa_link::direct::rt::Direct::on_wake`）：当场作废 STUN 缓存，强制重读网卡，报一次原因为 `Wake` 的网络变化，不过令牌桶。
 - **路由的本地 IP 不在了**：每个有 QUIC 的 `LinkHost` 另有一个检查，网卡变化通知时、或者每 `DirectCfg::poll_every` 看一次。某条路由（直连或 Relay，本机管道不算）记下的本地 IP 不在本机任何网卡上了，当场给这条路由发探测 PING、标可疑、重选发送路由，不去抖，也不过令牌桶。同一条路由只报一次，IP 回来以后清掉，之后再没了再报。读网卡失败的这一次跳过。
 - **候选不缓存**：主控方每次发 `cand`、应答方每次回复，都现收候选：host 地址现读网卡，`srflx` 用 STUN 缓存。网络变化时缓存已经作废，现查最多等 `DirectCfg::stun_wait`（默认 2 秒，`DirectCfg::default` 里的字面量）。
+
+### 9.6 STUN 服务器列表解析与回退策略
+
+`pa_link::direct::srflx` 负责把 STUN 服务器配置解析为最终要查询的 `SocketAddr`（`resolve_stun_with_policy`、`resolve_stun_with`、`resolve_stun_servers`、`resolve_stun_servers_with_fallback`、`resolve_stun_servers_without_fallback`、`resolve_stun_servers_with_policy`）：
+
+- 配置按逗号拆分并去掉每项首尾空白（空白本身不分隔地址），忽略空项与 `none`；字面量 `IP:port` 直接规范化（IPv4-mapped 还原）后去重加入，fake-ip 或分流路由只记 warn、不丢弃也不触发回退；域名每个取解析结果里的第一个 IPv4 与第一个 IPv6，去重后加入；总数超过 `MAX_STUN_SERVERS`（8 个）记 warn 并按首次出现顺序保留前 8 个。追加的默认字面量同样计入上限，没有预留位置。
+- 域名解析报错、无结果、解析出的地址是 fake-ip（`198.18.0.0/15`）或走分流 VPN 网卡（`NetEnv::default_iface` 与 `NetEnv::route_iface` 不同）时，只丢弃该地址并标记需要回退，其余合法地址保留。
+- 回退由 `StunFallbackPolicy` 明确控制：`Allow`（`resolve_stun_servers`、`resolve_stun_servers_with_fallback`、`resolve_stun_with` 的默认值，用于空配置/默认路径）在需要回退时把调用方给的 `fallback` 列表（跳过 fake-ip/分流路由项，除非全部兜底项都不可信）追加到结果；`Forbid`（`resolve_stun_servers_without_fallback`、`resolve_stun_with_policy(..., Forbid)`，用于显式自建列表）忽略任何 `fallback`，失败项只丢弃，全部失败返回空，绝不追加公共 STUN。
+- `pa_gate::resolve_stun_servers` 按输入自身推断意图（显式非空列表走 `Forbid`，空列表走默认列表 + `Allow`，`none` 返回空）；`pa_gate::resolve_stun_servers_for_intent` 使用调用方显式给定的 `StunListIntent`（默认路径即使有效列表已拼入名册 Hub STUN 也走 `Default + Allow`，超时或空结果保留默认兜底；显式自定义走 `Forbid`，保留符合条件的名册地址；仅含 `none` 时禁用），整次解析超时 4 秒，显式列表超时丢弃全部结果，包括有效字面量（策略与上层约定见 `docs/specs/gate-policy.md` §9）。`linkprobe` 有自己的解析函数，显式/默认列表失败项直接跳过，不追加公共回退。

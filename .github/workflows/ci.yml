@@ -50,6 +50,25 @@ jobs:
       - name: Check third-party license list and notices
         run: python3 scripts/third-party-licenses.py --check
 
+  secret-scan:
+    name: Secret scan
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # 历史扫描和 PR 的 merge-base 都需要完整历史
+          fetch-depth: 0
+
+      - name: Scan history and changes for secrets
+        env:
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+        run: |
+          python3 scripts/check-secrets.py --ci
+          python3 scripts/check-secrets-tests.py
+
   rust-workspace:
     name: Clippy, doc & test
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}

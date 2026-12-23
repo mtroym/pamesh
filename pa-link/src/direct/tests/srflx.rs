@@ -1,5 +1,6 @@
 //! STUN 驱动（`srflx`、「网络变化」里 STUN 的那部分），纯状态机。
 
+use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -521,6 +522,105 @@ async fn resolve_stun_falls_back_on_dns_error_fake_ip_and_vpn_route() {
         Ok(vec![sa("198.51.100.55:3478"), sa("[2001:db8::55]:3478")])
     });
     assert_eq!(got4, vec![sa("198.51.100.55:3478"), sa("[2001:db8::55]:3478")]);
+}
+
+#[test]
+fn explicit_stun_list_forbids_public_fallback_and_keeps_valid_addresses() {
+    // 显式列表（Forbid）：DNS 失败、无结果、fake-ip、分流路由只丢弃，合法自建地址保留；
+    // 即使调用方传了 Cloudflare 兜底列表也绝不追加；全部失败/空/禁用返回空。
+    use crate::direct::srflx::{
+        FALLBACK_STUN_SERVERS, StunFallbackPolicy, resolve_stun_servers_without_fallback, resolve_stun_with_policy,
+    };
+    use crate::testkit::{FakeNetEnv, if_addr};
+
+    let env = FakeNetEnv::new(vec![if_addr("en0", "192.168.1.5"), if_addr("utun4", "10.9.0.2")]);
+    env.set_routes(Some("en0"), Some("en0"), vec![("30.0.0.0".parse().unwrap(), 8, "utun4")]);
+
+    fn lookup(host: &str) -> std::io::Result<Vec<SocketAddr>> {
+        match host {
+            "failed.example:3478" => Err(std::io::Error::other("dns error")),
+            "empty.example:3478" => Ok(Vec::new()),
+            "fake.example:3478" => Ok(vec![sa("198.18.0.25:3478")]),
+            "vpn.example:3478" => Ok(vec![sa("30.1.2.3:3478")]),
+            "good.example:3478" => Ok(vec![sa("198.51.100.55:3478"), sa("[2001:db8::55]:3478")]),
+            other => panic!("unexpected host {other}"),
+        }
+    }
+
+    // 1. 混合成功：失败/空/fake-ip/分流路由项被丢弃，合法自建地址都在，且没有 Cloudflare 公共地址。
+    let got = resolve_stun_with_policy(
+        &["failed.example:3478", "good.example:3478", "empty.example:3478", "fake.example:3478", "vpn.example:3478", "203.0.113.77:3478"],
+        &*env,
+        &FALLBACK_STUN_SERVERS,
+        StunFallbackPolicy::Forbid,
+        lookup,
+    );
+    assert_eq!(
+        got,
+        vec![sa("198.51.100.55:3478"), sa("[2001:db8::55]:3478"), sa("203.0.113.77:3478")],
+        "合法自建地址不能缺，显式禁回退不能混进公共地址"
+    );
+    assert!(got.iter().all(|a| !FALLBACK_STUN_SERVERS.contains(a)), "不得出现公共 Cloudflare 回退地址：{got:?}");
+
+    // 2. 单项失败：整个列表只有失败项时返回空，不回退公共地址。
+    let only_failed = resolve_stun_with_policy(&["failed.example:3478"], &*env, &FALLBACK_STUN_SERVERS, StunFallbackPolicy::Forbid, lookup);
+    assert!(only_failed.is_empty(), "全部失败应返回空：{only_failed:?}");
+
+    // 3. 空结果 / fake-ip / 分流路由：全部不可用也返回空，不回退公共地址。
+    for spec in ["empty.example:3478", "fake.example:3478", "vpn.example:3478"] {
+        let got = resolve_stun_with_policy(&[spec], &*env, &FALLBACK_STUN_SERVERS, StunFallbackPolicy::Forbid, lookup);
+        assert!(got.is_empty(), "{spec} 应返回空而不是公共回退：{got:?}");
+    }
+
+    // 4. ["none"] / 空列表：不探测；字面量列表照用且不附加兜底。
+    for specs in [&["none"][..], &[][..]] {
+        assert!(
+            resolve_stun_with_policy(specs, &*env, &FALLBACK_STUN_SERVERS, StunFallbackPolicy::Forbid, lookup).is_empty(),
+            "{specs:?} 应返回空"
+        );
+    }
+    assert_eq!(
+        resolve_stun_with_policy(&["203.0.113.77:3478"], &*env, &FALLBACK_STUN_SERVERS, StunFallbackPolicy::Forbid, lookup),
+        vec![sa("203.0.113.77:3478")]
+    );
+
+    // 5. 异步入口同样遵守禁回退策略（字面量和 none 不依赖真实 DNS）。
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        assert_eq!(resolve_stun_servers_without_fallback(&["none"], &*env).await, Vec::<SocketAddr>::new());
+        assert_eq!(resolve_stun_servers_without_fallback(&["203.0.113.77:3478"], &*env).await, vec![sa("203.0.113.77:3478")]);
+    });
+}
+
+#[test]
+fn default_stun_resolution_still_allows_fallback_on_mixed_success() {
+    // 默认/空配置路径（Allow）：合法地址保留，失败项触发兜底追加，既有行为不变。
+    use crate::direct::srflx::{FALLBACK_STUN_SERVERS, StunFallbackPolicy, resolve_stun_with, resolve_stun_with_policy};
+    use crate::testkit::{FakeNetEnv, if_addr};
+
+    let env = FakeNetEnv::new(vec![if_addr("en0", "192.168.1.5")]);
+    fn lookup(host: &str) -> std::io::Result<Vec<SocketAddr>> {
+        match host {
+            "good.example:3478" => Ok(vec![sa("198.51.100.55:3478")]),
+            "failed.example:3478" => Err(std::io::Error::other("dns error")),
+            other => panic!("unexpected host {other}"),
+        }
+    }
+
+    let got = resolve_stun_with_policy(
+        &["good.example:3478", "failed.example:3478"],
+        &*env,
+        &FALLBACK_STUN_SERVERS,
+        StunFallbackPolicy::Allow,
+        lookup,
+    );
+    assert_eq!(
+        got,
+        vec![sa("198.51.100.55:3478"), sa("162.159.207.0:3478"), sa("[2606:4700:49::]:3478")],
+        "默认路径应保留合法地址并追加兜底"
+    );
+    // 旧入口 `resolve_stun_with` 等价于 Allow。
+    assert!(resolve_stun_with(&["none"], &*env, &FALLBACK_STUN_SERVERS, lookup).is_empty());
 }
 
 #[test]

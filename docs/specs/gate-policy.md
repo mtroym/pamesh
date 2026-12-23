@@ -211,3 +211,23 @@
   - `GateChannel::poll_read` / `poll_write` 返回 `ConnectionReset`，拒绝创建派生会话；
   - `IdemTable` 返回 `IdemDecision::Poisoned`，拒绝执行；
   - `PersonDirectory` 返回 `None`（按跨人无票拒绝）。
+
+---
+
+## 9. STUN 服务器解析与公共回退策略
+
+`pa_gate::resolve_stun_servers_for_intent(specs, intent)` 和 `pa_gate::resolve_stun_servers(specs)` 是上层（`pamesh daemon`、`pamesh netcheck` 等）组装直连 STUN 服务器列表的入口；上层不得绕过它们直接依赖 `pa-link`。`StunListIntent` 明确区分调用方意图，不能只凭已装配的列表是否为空反推：
+
+- **Default（默认路径）**：用户未显式配置 STUN。`specs` 为空（含全空白）时使用 `DEFAULT_LINK_STUN_SPECS`；`specs` 非空时按传入列表解析（例如 `pamesh daemon` 已拼入非隧道名册 Hub STUN 与内置 Cloudflare 兜底）。允许默认兜底：整次解析 4 秒超时或结果为空时回落到 `pa_link::direct::srflx::FALLBACK_STUN_SERVERS`（与 `DEFAULT_LINK_STUN_SPECS` 同一对）。
+- **Disabled（显式禁用）**：用户配置只含 `"none"`（忽略首尾空白和 ASCII 大小写，可重复）时返回空列表，不解析、不探测。
+- **Explicit（显式列表）**：用户显式配置非空列表时采用**禁止公共回退**策略（对应 `pa_link::direct::srflx::StunFallbackPolicy::Forbid`）。DNS 解析失败、无结果、解析地址落在 `198.18.0.0/15`（fake-ip）或路由出口偏离默认网卡的项/地址只丢弃，其余合法项照用；整次解析 4 秒超时则连有效字面量一起丢弃，与全部失败一样返回空列表。禁止隐式追加或改用 Cloudflare 公共 STUN。纯字面量 `IP:port` 直接接受（fake-ip / 分流路由只记 warn，发送路径另按 `docs/specs/link-protocol.md` §9.1 拦截 fake-ip 目的地址）。
+- **结果上限**。解析器按逗号拆分，去掉每项首尾空白。正常解析完成后按首次出现顺序去重，最多保留 8 个地址，名册地址在前，后面的本机地址或默认字面量都可能被截掉。默认意图的超时或空结果兜底在这一步之外直接返回内置的一对地址。
+- **隐私边界**。显式自建列表禁止隐式公共回退。符合条件的名册端点仍会参与解析，可能属于第三方。要关闭全部 STUN，须仅配置 `none` 或关闭直连。没有 `srflx` 候选时打洞成功率会下降，Hub 中继仍可用。
+
+`StunListIntent::from_specs(specs)` 按列表自身推断意图（空/全空白为 `Default`，只含 `none` 为 `Disabled`，其他非空为 `Explicit`）；`pa_gate::resolve_stun_servers(specs)` 等价于 `resolve_stun_servers_for_intent(specs, StunListIntent::from_specs(specs))`，保持 `pamesh netcheck` 与直接库调用的输入推断语义。
+
+上层约定：
+
+- `pamesh daemon` 由 `resolve_effective_stun_specs` 组装列表：`[link].stun` 只含 `none` 时取 `["none"]`；显式非空时取「非隧道/非 overlay 名册 Hub STUN + `[link].stun`」并集（不追加默认 Cloudflare）；空配置时取「非隧道/非 overlay 名册 Hub STUN + 内置 Cloudflare 兜底」并集。意图必须从用户原始 `[link].stun` 判定（`StunListIntent::from_specs(&cfg.link.stun)`），不能拿组装后的非空有效列表反推，再把列表和意图一起交给 `resolve_stun_servers_for_intent`：默认路径即使名册 DNS 让有效列表非空且整次解析超时或结果为空，仍保留默认兜底这一对；显式非空列表不获得隐含公共回退；`none` 保持禁用。`direct_enabled = false` 时直接返回空。
+- `pamesh netcheck` 不传 `--stun` 时默认探测 `DEFAULT_STUN_SERVERS_CSV` 对应的 Cloudflare 这一对；显式 `--stun` 列表走显式禁回退策略；重复传参或逗号分隔后只含 `none` 时按用法错误拒绝，混合列表忽略 `none`。严格内网不应使用默认探测。
+- 直接使用库且不调用上述解析器时，`GateOptions::stun_servers` 默认为空，不联系任何 STUN 服务器。

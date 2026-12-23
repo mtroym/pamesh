@@ -16,6 +16,27 @@ __pycache__/
 *.env
 .env*
 
+# 本地令牌、恢复密钥、成员身份/状态、私钥和身份临时文件：这些都能被 Git 收录，但绝不能进仓库
+*.token
+hub.token
+hub-token
+admin-token
+turn-secret
+recovery.key
+identity.json
+state.json
+roster_high.json
+cli-meta.json
+*.key
+*.key.pem
+*.pem
+*.p12
+*.pfx
+tls/key.pem
+.identity.json.*
+.state.json.*
+.roster_high.json.*
+
 # 工具与多 agent 临时工作目录
 .omc/
 .claude/

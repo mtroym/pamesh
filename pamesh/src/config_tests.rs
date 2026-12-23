@@ -178,9 +178,21 @@ fn effective_stun_chain_matches_contract() {
         vec!["203.0.113.20:3478", "198.51.100.30:3478", "192.0.2.9:3478"]
     );
 
-    // 3. 空配置：名册 Hub STUN 在前 + 内置 Cloudflare 兜底在后
+    // 3. 空配置：名册 Hub STUN 在前 + 内置 Cloudflare 兜底在后（默认路径）
     let empty_cfg = resolve_effective_stun_specs(&hub_stuns, &[]);
     assert_eq!(empty_cfg, vec!["203.0.113.20:3478", "198.51.100.30:3478", DEFAULT_STUN_SERVERS[0], DEFAULT_STUN_SERVERS[1],]);
+
+    // 4. 重复/混合大小写的 none 仍视为显式禁用
+    assert_eq!(resolve_effective_stun_specs(&hub_stuns, &["none".to_owned(), " NONE ".to_owned()]), vec!["none"]);
+
+    // 5. 显式列表里混入 none 时忽略 none，只保留显式自建项，不追加 Cloudflare
+    assert_eq!(
+        resolve_effective_stun_specs(&hub_stuns, &["none".to_owned(), "192.0.2.9:3478".to_owned()]),
+        vec!["203.0.113.20:3478", "198.51.100.30:3478", "192.0.2.9:3478"]
+    );
+
+    // 6. 空配置且没有名册 Hub STUN：仍取默认 Cloudflare 这一对
+    assert_eq!(resolve_effective_stun_specs(&[], &[]), vec![DEFAULT_STUN_SERVERS[0], DEFAULT_STUN_SERVERS[1]]);
 }
 
 #[test]

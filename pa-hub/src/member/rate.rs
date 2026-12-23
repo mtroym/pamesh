@@ -178,11 +178,6 @@ impl<K: Eq + Hash + Copy> SampledLim<K> {
         let idx = self.ensure_slot(key, t);
         self.slots[idx].1.penalize(t, self.rate, self.burst, extra_cost);
     }
-
-    #[cfg(test)]
-    pub(crate) fn len_and_cap(&self) -> (usize, usize) {
-        (self.slots.len(), self.index.capacity())
-    }
 }
 
 /// 单例全局令牌桶（如 `/hub/roster` 的 device 合计桶）。
@@ -216,19 +211,46 @@ mod tests {
     #[test]
     fn sampled_lim_never_grows_and_preserves_hot_victim() {
         let t0 = Instant::now();
+        for cap in [8, 32, 63] {
+            let mut lim = SampledLim::<u32>::new(cap, 10.0, 20.0, t0);
+            let index_cap = lim.index.capacity();
+            let slots_cap = lim.slots.capacity();
+            assert!(index_cap >= 2 * cap && slots_cap >= cap);
+            // HashMap 删除后可用容量可能因墓碑减少。逐步检查预分配上界和双向索引，不要求可用容量恒定。
+            for key in 0..200 {
+                let _ = lim.take(key, t0);
+                assert_eq!(lim.slots.len(), cap.min(key as usize + 1));
+                assert_eq!(lim.slots.capacity(), slots_cap);
+                assert!(lim.index.capacity() <= index_cap);
+                assert_eq!(lim.index.len(), lim.slots.len());
+                for (idx, (k, _)) in lim.slots.iter().enumerate() {
+                    assert_eq!(lim.index.get(k), Some(&idx));
+                }
+            }
+        }
+
+        // 抽样只保证在样本内选剩余令牌最多者。让首个候选必为耗尽的热点，后续候选中有更空闲的桶。
         let mut lim = SampledLim::<u32>::new(32, 10.0, 20.0, t0);
-        let init_cap = lim.len_and_cap().1;
-        for _ in 0..20 {
-            assert!(lim.take(999, t0).is_ok());
+        for key in 0..32 {
+            assert!(lim.take(key, t0).is_ok());
         }
-        assert!(lim.take(999, t0).is_err(), "热点源 999 应已耗尽");
-        // 用 200 个新源刷满并触发抽样淘汰：热点源 999 剩余令牌为 0，不会被优先淘汰洗白
-        for i in 1..=200u32 {
-            let _ = lim.take(i, t0 + Duration::from_millis(10));
+        lim.rng = 3;
+        let hot = (lim.next_rand() % 32) as u32;
+        assert_ne!(lim.next_rand() % 32, hot as usize);
+        lim.rng = 3;
+        for _ in 1..20 {
+            assert!(lim.take(hot, t0).is_ok());
         }
-        assert!(lim.len_and_cap().0 <= 32);
-        assert_eq!(lim.len_and_cap().1, init_cap, "容量不得扩容");
-        assert!(lim.take(999, t0 + Duration::from_millis(20)).is_err(), "热点源不该被淘汰洗白");
+        assert!(lim.take(hot, t0).is_err());
+        let t = t0 + Duration::from_millis(10);
+        assert!(lim.take(999, t).is_ok(), "应淘汰仍有余额的桶");
+        assert!(lim.index.contains_key(&hot), "热点必须保留，不能靠新槽的限额碰巧拒绝");
+        assert_eq!(lim.take(hot, t), Err(90));
+        // 后续可能抽到全空样本，热点不保证常驻；即使换槽也不能重获额度。
+        for key in 1000..1200 {
+            let _ = lim.take(key, t);
+        }
+        assert!(lim.take(hot, t0 + Duration::from_millis(20)).is_err());
     }
 
     #[test]

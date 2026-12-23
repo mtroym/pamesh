@@ -28,6 +28,18 @@ fn request_encoding_and_response_parsing() {
 }
 
 #[tokio::test]
+async fn resolve_stun_list_rejects_none_and_keeps_explicit_literals() {
+    assert!(matches!(resolve_stun_list("").await, Err(PameshError::Usage(_))));
+    assert!(matches!(resolve_stun_list("none").await, Err(PameshError::Usage(_))));
+    assert!(matches!(resolve_stun_list(" NONE ").await, Err(PameshError::Usage(_))));
+    assert!(matches!(resolve_stun_list("none, , NoNe,").await, Err(PameshError::Usage(_))));
+    assert_eq!(resolve_stun_list("none, 192.0.2.10:3478, NONE").await.unwrap(), vec!["192.0.2.10:3478".parse().unwrap()]);
+    let got = resolve_stun_list("192.0.2.10:3478, 198.51.100.20:3478").await.expect("显式字面量列表应可用");
+    assert_eq!(got, vec!["192.0.2.10:3478".parse().unwrap(), "198.51.100.20:3478".parse().unwrap()]);
+    assert!(got.iter().all(|a| !pa_proto::hub::DEFAULT_STUN_SERVERS.iter().any(|d| d.parse::<SocketAddr>().ok() == Some(*a))));
+}
+
+#[tokio::test]
 async fn netcheck_runs_against_local_mock_stun_responder() {
     let srv_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let srv_addr = srv_sock.local_addr().unwrap();

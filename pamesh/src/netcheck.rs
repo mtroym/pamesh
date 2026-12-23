@@ -127,12 +127,12 @@ pub fn parse_per_sec(s: &str) -> Result<u32, String> {
 /// 解析逗号分隔的 STUN 服务器地址列表。
 pub async fn resolve_stun_list(spec: &str) -> Result<Vec<SocketAddr>, PameshError> {
     let items: Vec<String> = spec.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
-    if items.is_empty() || (items.len() == 1 && items[0].eq_ignore_ascii_case("none")) {
+    if items.iter().all(|item| item.eq_ignore_ascii_case("none")) {
         return Err(PameshError::Usage("请至少提供一个有效的 STUN 服务器（不可为 none）".into()));
     }
     let resolved = resolve_stun_servers(&items).await;
     if resolved.is_empty() {
-        return Err(PameshError::Netcheck("没有可用的 STUN 服务器".into()));
+        return Err(PameshError::Netcheck("没有可用的 STUN 服务器（显式列表不回退公共 STUN）".into()));
     }
     Ok(resolved)
 }

@@ -557,4 +557,17 @@ async fn stun_chain_skips_tunnel_hub_and_respects_none_and_explicit_list() {
     .unwrap();
     let res5 = resolve_daemon_stun_servers(&cfg, std::slice::from_ref(&roster_hub)).await;
     assert_eq!(res5, vec!["192.0.2.10:3478".parse().unwrap()]);
+
+    // 6. [link].stun 为空（默认）：非隧道 Hub STUN + 内置 Cloudflare 兜底这一对
+    cfg = PameshConfig::from_toml_str(
+        "[node]\nroles=[\"member\"]\n[[hub]]\nid=\"h1\"\n[[hub.route]]\nname=\"main\"\nurl=\"wss://hub.example.com/hub\"\n",
+    )
+    .unwrap();
+    let res6 = resolve_daemon_stun_servers(&cfg, std::slice::from_ref(&roster_hub)).await;
+    let expected6: Vec<SocketAddr> = vec![
+        "198.51.100.20:3478".parse().unwrap(),
+        pa_proto::hub::DEFAULT_STUN_SERVERS[0].parse().unwrap(),
+        pa_proto::hub::DEFAULT_STUN_SERVERS[1].parse().unwrap(),
+    ];
+    assert_eq!(res6, expected6);
 }

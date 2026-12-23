@@ -109,6 +109,18 @@ fn push_unique(out: &mut Vec<SocketAddr>, a: SocketAddr) {
     }
 }
 
+/// 解析失败或解析结果不可信时的回退策略。
+///
+/// 默认路径（空配置/内置默认列表）用 [`Allow`](Self::Allow)，允许按调用方提供的 `fallback` 列表追加公共兜底；
+/// 显式配置的 STUN 列表用 [`Forbid`](Self::Forbid)，解析失败只丢弃、绝不把探测发给公共 STUN。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StunFallbackPolicy {
+    /// 允许追加 `fallback` 列表（按原有规则跳过 fake-ip / 分流路由的兜底项，除非全部兜底项都不可信）。
+    Allow,
+    /// 禁止追加任何回退地址；`fallback` 被忽略，失败项只丢弃，全部失败返回空。
+    Forbid,
+}
+
 /// 解析一组 STUN 服务器配置（字面量 `IP:port` 或域名 `host:port`），默认以 [`FALLBACK_STUN_SERVERS`] 为兜底（按 [`MAX_STUN_SERVERS`] 封顶）。
 pub async fn resolve_stun_servers(specs: &[&str], env: &dyn NetEnv) -> Vec<SocketAddr> {
     resolve_stun_servers_with_fallback(specs, &FALLBACK_STUN_SERVERS, env).await
@@ -116,6 +128,21 @@ pub async fn resolve_stun_servers(specs: &[&str], env: &dyn NetEnv) -> Vec<Socke
 
 /// 同 [`resolve_stun_servers`]，兜底列表由调用方显式指定（可把调用方配置的自建 STUN 字面量 IP 拼在后面）。
 pub async fn resolve_stun_servers_with_fallback(specs: &[&str], fallback: &[SocketAddr], env: &dyn NetEnv) -> Vec<SocketAddr> {
+    resolve_stun_servers_with_policy(specs, fallback, StunFallbackPolicy::Allow, env).await
+}
+
+/// 解析显式配置的 STUN 服务器列表：解析失败、无结果、fake-IP 或分流路由的地址只丢弃，绝不追加公共回退地址。
+pub async fn resolve_stun_servers_without_fallback(specs: &[&str], env: &dyn NetEnv) -> Vec<SocketAddr> {
+    resolve_stun_servers_with_policy(specs, &[], StunFallbackPolicy::Forbid, env).await
+}
+
+/// 同 [`resolve_stun_servers`]，回退行为由 `policy` 明确指定；[`StunFallbackPolicy::Forbid`] 时忽略 `fallback`。
+pub async fn resolve_stun_servers_with_policy(
+    specs: &[&str],
+    fallback: &[SocketAddr],
+    policy: StunFallbackPolicy,
+    env: &dyn NetEnv,
+) -> Vec<SocketAddr> {
     let mut cache = Vec::new();
     for raw in specs {
         for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty() && *s != "none") {
@@ -125,7 +152,7 @@ pub async fn resolve_stun_servers_with_fallback(specs: &[&str], fallback: &[Sock
             }
         }
     }
-    resolve_stun_with(specs, env, fallback, |host| {
+    resolve_stun_with_policy(specs, env, fallback, policy, |host| {
         for (k, r) in &cache {
             if k == host {
                 return match r {
@@ -138,12 +165,27 @@ pub async fn resolve_stun_servers_with_fallback(specs: &[&str], fallback: &[Sock
     })
 }
 
-/// 同步版 STUN 解析（注入 `lookup` 和 `fallback`，供单测与 `VirtualNet` 测下面前两条）：
-/// - 域名解析失败或无结果：记 warn，启用 `fallback` 内置 IP；
+/// 同 [`resolve_stun_with_policy`]，采用默认的 [`StunFallbackPolicy::Allow`] 回退行为。
+pub fn resolve_stun_with<F>(specs: &[&str], env: &dyn NetEnv, fallback: &[SocketAddr], lookup: F) -> Vec<SocketAddr>
+where
+    F: FnMut(&str) -> io::Result<Vec<SocketAddr>>,
+{
+    resolve_stun_with_policy(specs, env, fallback, StunFallbackPolicy::Allow, lookup)
+}
+
+/// 同步版 STUN 解析（注入 `lookup`、`fallback` 和 `policy`，供单测与 `VirtualNet` 测下面规则）：
+/// - 域名解析失败或无结果：记 warn；[`StunFallbackPolicy::Allow`] 时启用 `fallback`，[`StunFallbackPolicy::Forbid`] 时不回退；
 /// - 域名解析出的地址落在 `198.18.0.0/15`（fake-ip）或系统路由出口网卡不是默认路由那块网卡（走分流 VPN）：
-///   记 warn，丢掉该不可信地址并改用 `fallback` 内置 IP；
+///   记 warn，丢掉该不可信地址；`Allow` 时启用 `fallback`，`Forbid` 时不回退；
+/// - 字面量 `IP:port` 直接接受（fake-ip / 分流路由只记 warn，不丢弃也不触发回退）；
 /// - 去重后按 [`MAX_STUN_SERVERS`]（8 个）封顶。
-pub fn resolve_stun_with<F>(specs: &[&str], env: &dyn NetEnv, fallback: &[SocketAddr], mut lookup: F) -> Vec<SocketAddr>
+pub fn resolve_stun_with_policy<F>(
+    specs: &[&str],
+    env: &dyn NetEnv,
+    fallback: &[SocketAddr],
+    policy: StunFallbackPolicy,
+    mut lookup: F,
+) -> Vec<SocketAddr>
 where
     F: FnMut(&str) -> io::Result<Vec<SocketAddr>>,
 {
@@ -174,7 +216,11 @@ where
                     let v6 = all.iter().find(|a| a.ip().to_canonical().is_ipv6()).copied();
                     let picked: Vec<SocketAddr> = v4.into_iter().chain(v6).map(canonical).collect();
                     if picked.is_empty() {
-                        tracing::warn!(spec = %item, "link: STUN DNS returned no addresses, falling back to built-in STUN IPs");
+                        if policy == StunFallbackPolicy::Allow {
+                            tracing::warn!(spec = %item, "link: STUN DNS returned no addresses, falling back to fallback STUN IPs");
+                        } else {
+                            tracing::warn!(spec = %item, "link: STUN DNS returned no addresses, dropping it (public fallback disabled)");
+                        }
                         need_fallback = true;
                     }
                     for sa in picked {
@@ -183,14 +229,25 @@ where
                         if fake || vpn {
                             let def = rc.default_iface(sa.is_ipv6()).map(str::to_owned);
                             let rt = rc.route_iface(sa.ip()).map(str::to_owned);
-                            tracing::warn!(
-                                spec = %item,
-                                resolved = %sa,
-                                default_if = ?def,
-                                route_if = ?rt,
-                                fake_ip = fake,
-                                "link: resolved STUN address routes away from default interface or is fake-ip, switching to built-in STUN IPs"
-                            );
+                            if policy == StunFallbackPolicy::Allow {
+                                tracing::warn!(
+                                    spec = %item,
+                                    resolved = %sa,
+                                    default_if = ?def,
+                                    route_if = ?rt,
+                                    fake_ip = fake,
+                                    "link: resolved STUN address routes away from default interface or is fake-ip, switching to fallback STUN IPs"
+                                );
+                            } else {
+                                tracing::warn!(
+                                    spec = %item,
+                                    resolved = %sa,
+                                    default_if = ?def,
+                                    route_if = ?rt,
+                                    fake_ip = fake,
+                                    "link: resolved STUN address routes away from default interface or is fake-ip, dropping it (public fallback disabled)"
+                                );
+                            }
                             need_fallback = true;
                         } else {
                             push_unique(&mut out, sa);
@@ -198,13 +255,17 @@ where
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(spec = %item, err = %e, "link: STUN DNS lookup failed, falling back to built-in STUN IPs");
+                    if policy == StunFallbackPolicy::Allow {
+                        tracing::warn!(spec = %item, err = %e, "link: STUN DNS lookup failed, falling back to fallback STUN IPs");
+                    } else {
+                        tracing::warn!(spec = %item, err = %e, "link: STUN DNS lookup failed, dropping it (public fallback disabled)");
+                    }
                     need_fallback = true;
                 }
             }
         }
     }
-    if need_fallback {
+    if need_fallback && policy == StunFallbackPolicy::Allow {
         let flags: Vec<(SocketAddr, bool)> = fallback.iter().map(|&a| (a, is_fake_ip(a.ip()) || rc.is_vpn_routed(a.ip()))).collect();
         let has_non_vpn = flags.iter().any(|(_, bad)| !*bad);
         for (fb, bad) in flags {

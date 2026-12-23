@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # 本地或任意一台构建机上跑和 CI（.github/workflows/ci.yml）同样的门禁。在仓库根目录执行：
 #
-#   scripts/verify.sh               fmt、架构护栏、第三方许可证、clippy（含 pa-hub 特性矩阵）、rustdoc、测试（含 pa-hub 特性矩阵）
-#   scripts/verify.sh --quick       只跑 fmt、架构护栏、第三方许可证和 clippy -D warnings
+#   scripts/verify.sh               fmt、架构护栏、第三方许可证、秘密扫描与自测、clippy（含 pa-hub 特性矩阵）、rustdoc、测试（含 pa-hub 特性矩阵）
+#   scripts/verify.sh --quick       只跑 fmt、架构护栏、第三方许可证、秘密扫描与自测和 clippy -D warnings
 #   scripts/verify.sh --interop     另外跑独立 workspace pa-interop-tests 的 clippy 和测试（不在默认 CI 里）
 #   scripts/verify.sh --workflows   另外用 scripts/check-workflows.py 校验工作流（要 actionlint 或 PyYAML）
-#   scripts/verify.sh --cargo-only  跳过 fmt、架构护栏和许可证检查，只跑 cargo 那几步。给只收到源码副本、没有 .git 的构建机用；
-#                                   这时 fmt、check-arch.py 和 third-party-licenses.py 要在有 .git 的那份工作区里另跑
+#   scripts/verify.sh --cargo-only  跳过 fmt、架构护栏、许可证和秘密扫描检查，只跑 cargo 那几步。给只收到源码副本、没有 .git 的构建机用；
+#                                   这时 fmt、check-arch.py、third-party-licenses.py 和 check-secrets.py 要在有 .git 的那份工作区里另跑
 #
 # 需要 stable Rust（rust-version 见 Cargo.toml）和 python3。任何一步失败就停下、退出非零。
 set -euo pipefail
@@ -33,6 +33,9 @@ if [ "$cargo_only" = 0 ]; then
   python3 scripts/check-arch.py --all
   step "第三方许可证清单和全文 third-party-licenses.py --check"
   python3 scripts/third-party-licenses.py --check
+  step "秘密扫描 check-secrets.py --history 与自测"
+  python3 scripts/check-secrets.py --history
+  python3 scripts/check-secrets-tests.py
 fi
 if [ "$workflows" = 1 ]; then
   step "工作流校验 check-workflows.py"

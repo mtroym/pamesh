@@ -1,38 +1,39 @@
 #!/usr/bin/env bash
-# 可选的提交钩子（启用：git config --local core.hooksPath .githooks）。只做两件事：
+# 可选的提交钩子（启用：git config --local core.hooksPath .githooks）。只做三件事：
 #   1. 提交身份检查：设了 `git config hooks.expectedEmail <邮箱>` 才查，提交用的 user.email 必须和它一样；
 #      没设就跳过（外部贡献者不受影响）。
-#   2. 密钥扫描：暂存内容新增的行里不能有令牌、私钥这类东西；设了
-#      `git config hooks.secretFiles <文件1>:<文件2>…` 的话，这些文件的内容（去掉空白）也不能出现在暂存内容里。
+#   2. 密钥扫描：调用 scripts/check-secrets.py --staged，与 CI 共用同一套规则（敏感环境变量赋值、
+#      常见令牌/私钥头、PAK1-/PA1- 长文本、敏感路径）；只报规则和位置，绝不回显匹配到的秘密原文。
+#   3. 密钥文件比对：设了 `git config hooks.secretFiles <文件1>:<文件2>…` 的话，这些文件的内容（去掉空白）
+#      也不能出现在暂存内容里。
 # 格式、架构护栏这些由 CI 和 scripts/verify.sh 管，钩子里不重复。
 set -euo pipefail
 fail() { echo "pre-commit: $*" >&2; exit 1; }
 
 want_email=$(git config --get hooks.expectedEmail || true)
 if [ -n "$want_email" ] && [ "$(git config user.email)" != "$want_email" ]; then
-  fail "提交身份不对：$(git config user.email)，应为 $want_email（hooks.expectedEmail）"
+  fail "提交身份不对：$(git config user.email)，应为 ${want_email}（hooks.expectedEmail）"
 fi
 
 [ -z "$(git diff --cached --name-only)" ] && exit 0
 
-pat='gh[opsu]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|BEGIN [A-Z ]*PRIVATE KEY|AKIA[0-9A-Z]{16}|xox[bpas]-[A-Za-z0-9-]{10,}|WSPROBE_TOKEN=['\''"]?[A-Za-z0-9_%-]{8,}|ADMIN_TOKEN=['\''"]?[A-Za-z0-9_%-]{8,}|TURN_SECRET=['\''"]?[A-Za-z0-9_%-]{8,}|PA_RELEASE_SIGNING_KEY=['\''"]?[A-Za-z0-9+/=_-]{16,}|PA_HOOK_TOKEN=['\''"]?[A-Za-z0-9+/=_-]{16,}'
-# 先把 diff 存下来再 grep：`git diff | grep -q` 在 pipefail 下，grep 找到就提前退出，git diff 收到 SIGPIPE，
-# 整条管道算失败，`if` 当成「没找到」，diff 大了检查就被悄悄跳过。
-diff=$(git diff --cached -U0)
-added=$(grep '^+' <<< "$diff" || true)
-if grep -qE "$pat" <<< "$added"; then
-  fail "暂存内容像是带了令牌或私钥（模式：$pat）；任何路径都不豁免"
-fi
+root=$(git rev-parse --show-toplevel)
+scanner="$root/scripts/check-secrets.py"
+[ -f "$scanner" ] || fail "找不到共享秘密扫描脚本 scripts/check-secrets.py"
+python3 "$scanner" --staged --quiet || fail "暂存内容没过秘密扫描（规则和位置见上）"
 
 secret_files=$(git config --get hooks.secretFiles || true)
 if [ -n "$secret_files" ]; then
+  # 先把 diff 存下来再 grep：`git diff | grep -q` 在 pipefail 下，grep 找到就提前退出，git diff 收到 SIGPIPE，
+  # 整条管道算失败，`if` 当成「没找到」，diff 大了检查就被悄悄跳过。
+  diff=$(git diff --cached -U0)
   IFS=: read -r -a files <<< "$secret_files"
   for f in "${files[@]}"; do
     f="${f/#\~/$HOME}"
     [ -s "$f" ] || continue
     tok=$(tr -d '[:space:]' < "$f")
     [ -n "$tok" ] || continue   # 只有空白的文件不算：空模式会匹配所有 diff，挡下每个提交
-    if grep -qF -- "$tok" <<< "$diff"; then fail "暂存内容里有密钥文件的内容（$f）"; fi
+    if grep -qF -- "$tok" <<< "$diff"; then fail "暂存内容里有 hooks.secretFiles 指定的密钥文件内容（${f}）"; fi
   done
 fi
 exit 0

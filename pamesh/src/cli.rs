@@ -28,7 +28,7 @@ pub struct Cli {
 
 #[derive(Clone, Debug, Subcommand)]
 pub enum Cmd {
-    /// 创建 PAR2（或 --par1 兼容）网创世与首个成员目录（0700）
+    /// 创建 PAR2（或 --par1 兼容）网创世与首个成员目录（0700）；未显式 --recovery-key-out 时恢复密钥只输出到交互终端
     Init(InitArgs),
     /// 显示加入当前网络所需的公开引导信息（绝不含恢复密钥或令牌）
     JoinInfo(JoinInfoArgs),

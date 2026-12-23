@@ -29,38 +29,39 @@ pamesh 是一套给自己的设备组网用的网络层：几台机器（电脑�
 
 ### 安装与构建
 
-需要 stable Rust（最低版本见 `Cargo.toml` 的 `rust-version`）：
+目前提供源码预览，尚无预编译包。在 Linux 或 macOS 上安装 stable Rust（最低版本见 `Cargo.toml` 的 `rust-version`），然后运行以下命令。
 
 ```bash
-cargo build --release -p pamesh          # 单一二进制 pamesh，产物 target/release/pamesh
-cargo test --workspace                   # 全部测试
-scripts/verify.sh                        # 和 CI 一样的门禁：fmt、架构护栏、clippy、rustdoc、测试
+git clone https://github.com/mtroym/pamesh.git
+cd pamesh
+cargo build --release --locked -p pamesh
+./target/release/pamesh --version
 ```
 
-或使用安装脚本预览/安装预编译产物（见 [`docs/install.md`](docs/install.md)）：
+安装到用户目录和配置守护进程的步骤见 [安装指南](docs/install.md)。参与开发时可在仓库根目录运行以下检查。
 
 ```bash
-bash scripts/install.sh --dry-run
+cargo test --workspace --locked          # 主工作区测试
+scripts/verify.sh                        # 格式、架构、许可证、秘密扫描、Clippy、文档和测试矩阵
 ```
 
 系统与用户级服务单元模板（systemd / macOS launchd）在 [`deploy/`](deploy/)。
 
 ### 默认值
 
-- **默认会联系 Cloudflare 的公共 STUN**。直连打洞要问 STUN 服务器拿本机的公网地址，库里内置的兜底只有 Cloudflare 公共 STUN
-  的一个 IPv4、一个 IPv6 字面量地址（`pa_proto::hub::DEFAULT_STUN_SERVERS`）。用到它的地方：
-  - `pa_gate::resolve_stun_servers` 收到空列表时，用这一对；
-  - 列表里写的是域名时，DNS 解析失败、没有结果、解析到 fake-ip（`198.18.0.0/15`）或走 VPN 路由的地址，或者整个解析超过
-    4 秒，都回落到这一对，只记一条 warn；
-  - `linkprobe` 的 `--stun` 默认值就是这一对。
-
-  Cloudflare 因此能看到节点的公网地址，以及节点上线、换网的时间。直接用库、不调 `resolve_stun_servers` 时，`pa_gate::GateOptions`
-  的 `stun_servers` 默认是空的，不问任何 STUN。
-- **完全不联系第三方**，三种做法任选：
-  - STUN 列表只写一项 `none`：不问 STUN，没有 `srflx` 候选，打洞成功率会下降；`linkprobe` 写 `--stun none`；
-  - 只写自己 STUN 服务器的字面量 IP（`IP:端口`）：不做 DNS，也就不会回落；`pa-hub --stun-listen` 能让自己的 Hub 兼做 STUN；
-  - 关掉直连（`pa_gate::GateConfig` 的 `direct_enabled = false`）：会话只走 Hub 中继。
-- **STUN 解析链**：`pamesh daemon` 按「`["none"]` 禁用 → 显式非空 `[link].stun` 与非隧道名册 Hub STUN 并集 → 空配置时回落非隧道名册 Hub STUN 与 Cloudflare 兜底」规则装配直连探测列表。详情见 [`docs/install.md`](docs/install.md)。
+- **默认可能联系 Cloudflare 公共 STUN**。直连打洞需要查询本机公网地址。收到探测的服务器能看到节点的公网地址和上线、换网时间。
+  `pamesh daemon` 先用符合条件的名册 Hub STUN，再按 `[link].stun` 选择后续地址。
+  - 留空时追加内置 Cloudflare IPv4 和 IPv6 字面量。解析按出现顺序去重，只取前 8 个地址，名册地址可能挤掉一个或两个默认地址。
+    整次解析超过 4 秒或结果为空时，默认路径直接返回内置这一对。
+  - 指定自建地址会禁止隐式公共回退。名册地址仍然有效，可能指向第三方。单个域名失败或其结果被过滤时，其他有效地址仍可用。
+    整次解析超过 4 秒则丢弃全部结果，包括有效字面量。可用 `pa-hub --stun-listen` 提供自建 STUN。
+  - 若要关闭全部 STUN，设 `stun = ["none"]`。这样没有 `srflx` 候选，打洞成功率会下降。设 `direct_enabled = false` 则只走 Hub 中继。
+- `pamesh netcheck` 默认探测 Cloudflare 这一对，严格内网请显式指定服务器。可重复传入 `--stun` 或用逗号分隔，逐项去除首尾空白。
+  显式列表禁止公共回退，只含 `none` 按用法错误拒绝。`linkprobe` 默认也用这一对，显式列表跳过失败项，可用 `--stun none` 关闭。
+- 直接使用库时，`pa_gate::GateOptions::stun_servers` 默认为空。`pa_gate::resolve_stun_servers` 将空列表视为默认配置。
+  已合并名册地址时，用 `pa_gate::resolve_stun_servers_for_intent` 传入原始配置的 `StunListIntent`。详见 [安装指南](docs/install.md)。
+- **终端录制能捕获秘密**。恢复密钥和配对码默认显示在控制终端 `/dev/tty`，重定向 stdout 仍会被录制。
+  请在不录制的会话中操作，支持导出密钥的命令也可用 `--recovery-key-out` 新建受控的 `0600` 文件。
 - `pa-hub --origins` 默认为空：放行没有 `Origin` 头的请求和同源请求，同源靠 `Host` 头判断（`Origin` 的主机部分等于 `Host`）；
   别的带 `Origin` 的请求一律拒绝。要给别的域名下的网页前端用，显式写上它的来源，比如 `--origins app.example.com`。
 
@@ -94,7 +95,7 @@ Hub 是自建的，但协议不信任它看内容。具体来说：
 - 和 Tailscale 同时用时，设备之间的直连不走 tailnet 的地址，打不通就留在 Hub 中继上。
 - 用户级安装（不用 root）开 Hub 时，Hub 进程没法降权运行，且同 UID 进程可访问本机 UDS 接口；公网 Hub 请按 [`docs/install.md`](docs/install.md) 采用系统级双服务单元。
 - 首次安装脚本只信 GitHub 的 HTTPS：第一次下载的二进制有没有被换掉，只靠 GitHub 的 TLS 证书保证；安装后升级请走 `pamesh upgrade`（Ed25519 签名清单验签）。
-- 默认会联系 Cloudflare 的公共 STUN，见上面「默认值」。
+- 默认可能联系 Cloudflare 的公共 STUN，见上面「默认值」。
 
 ### 许可证
 
@@ -130,42 +131,47 @@ Protocol and security specs live in [`docs/specs/`](docs/specs/) (in Chinese). S
 
 ### Installation & Building
 
-Requires stable Rust (minimum version in `rust-version` of `Cargo.toml`):
+This preview is available as source only. On Linux or macOS, install stable Rust (see `rust-version` in `Cargo.toml` for the minimum version), then run the following commands.
 
 ```bash
-cargo build --release -p pamesh          # single binary at target/release/pamesh
-cargo test --workspace                   # all tests
-scripts/verify.sh                        # same gates as CI: fmt, architecture guardrails, clippy, rustdoc, tests
+git clone https://github.com/mtroym/pamesh.git
+cd pamesh
+cargo build --release --locked -p pamesh
+./target/release/pamesh --version
 ```
 
-Or preview prebuilt installation with:
+See the [installation guide](docs/install.md#english) to install the binary and configure the daemon. Contributors can run these checks at the repository root.
 
 ```bash
-bash scripts/install.sh --dry-run
+cargo test --workspace --locked          # main workspace tests
+scripts/verify.sh                        # formatting, architecture, licenses, secret scanning, Clippy, docs and test matrix
 ```
 
 Service unit templates (systemd and macOS launchd) live in [`deploy/`](deploy/).
 
 ### Defaults
 
-- **By default nodes contact Cloudflare's public STUN.** Hole punching asks a STUN server for the node's public address. The
-  only built-in fallback is one IPv4 and one IPv6 literal address of Cloudflare's public STUN
-  (`pa_proto::hub::DEFAULT_STUN_SERVERS`). It is used when:
-  - `pa_gate::resolve_stun_servers` is given an empty list;
-  - a configured hostname fails to resolve, resolves to nothing, resolves to a fake-ip (`198.18.0.0/15`) or VPN-routed
-    address, or resolution as a whole takes longer than 4 seconds; the fallback is applied with only a warning in the log;
-  - `linkprobe --stun` is left at its default.
-
-  Cloudflare can therefore see the node's public address and when it comes online or changes networks. When you use the
-  libraries directly and do not call `resolve_stun_servers`, `pa_gate::GateOptions::stun_servers` is empty by default and no
-  STUN server is contacted.
-- **To contact no third party at all**, pick one:
-  - set the STUN list to the single entry `none`: no STUN queries, no `srflx` candidates, lower hole-punching success; for
-    `linkprobe` use `--stun none`;
-  - list only literal IPs (`IP:port`) of your own STUN servers: no DNS lookup, so no fallback; `pa-hub --stun-listen` lets
-    your own Hub answer STUN;
-  - turn direct connections off (`direct_enabled = false` in `pa_gate::GateConfig`): sessions only use the Hub relay.
-- **STUN resolution chain**: `pamesh daemon` selects `["none"]`, explicit `[link].stun + non-tunnel roster STUNs`, or `[non-tunnel roster STUNs + Cloudflare fallback]` when `[link].stun` is empty; see [`docs/install.md`](docs/install.md).
+- **Nodes may contact Cloudflare public STUN by default.** Hole punching uses STUN to learn the node's public address.
+  Servers receiving probes can see that address and when the node comes online or changes networks. `pamesh daemon`
+  starts with eligible roster Hub STUN servers and applies `[link].stun` as follows.
+  - An empty list appends the built-in Cloudflare IPv4 and IPv6 literals. Resolution keeps the first eight distinct
+    addresses in order, so roster entries can displace either or both defaults. An empty result or a four-second
+    overall timeout returns the built-in pair.
+  - Custom servers disable implicit public fallback. Eligible roster servers remain active and may belong to third
+    parties. A failed or filtered DNS answer leaves other valid entries available. An overall four-second timeout
+    discards every result, including valid literals. Use `pa-hub --stun-listen` to run your own STUN service.
+  - Set `stun = ["none"]` to disable all STUN probes. Losing `srflx` candidates can reduce hole-punching success.
+    With `direct_enabled = false`, sessions use only Hub relays.
+- `pamesh netcheck` probes the Cloudflare pair by default. On strict intranets, supply servers explicitly by repeating
+  `--stun` or separating entries with commas. Leading and trailing whitespace is trimmed. Explicit lists forbid
+  public fallback. Passing only `none` is a usage error. `linkprobe` defaults to the same pair, skips failed explicit
+  entries and supports `--stun none`.
+- For library callers, `pa_gate::GateOptions::stun_servers` starts empty. `pa_gate::resolve_stun_servers` treats
+  an empty list as the default. After merging roster addresses, pass the original `StunListIntent` to
+  `pa_gate::resolve_stun_servers_for_intent`. See the [installation guide](docs/install.md).
+- **Terminal recordings can capture secrets.** Recovery keys and pairing codes appear on the controlling terminal
+  (`/dev/tty`) even when stdout is redirected. Use an unrecorded session or, for commands that support key export,
+  create a protected `0600` file with `--recovery-key-out`.
 - `pa-hub --origins` is empty by default: requests without an `Origin` header and same-origin requests are allowed, where
   same-origin is decided by the `Host` header (the host part of `Origin` equals `Host`); every other request carrying an
   `Origin` is rejected. To serve a web front end on another domain, list its origin explicitly, e.g.
@@ -210,7 +216,7 @@ Hubs are self-hosted, but the protocol does not trust them with content. Specifi
   the session stays on the Hub relay.
 - A user-level (non-root) install cannot drop privileges for the Hub process and shares UID access to the local UDS socket; prefer the split system units in [`deploy/`](deploy/) for public Hubs.
 - The first install relies on GitHub HTTPS transport security; subsequent updates use `pamesh upgrade` with Ed25519 signature verification.
-- Nodes contact Cloudflare's public STUN by default; see Defaults above.
+- Nodes may contact Cloudflare's public STUN by default. See Defaults above.
 
 ### License
 

@@ -7,6 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use pa_link::direct::srflx::StunFallbackPolicy;
 use pa_proto::id::Fpr;
 
 use crate::channel::GateRequest;
@@ -38,29 +39,122 @@ impl Default for GateConfig {
     }
 }
 
-/// 解析并校验供 `pa-link` 直连使用的 STUN 地址列表（4 秒超时兜底，失败回落内置兜底的字面量 IP，永不阻塞启动）。
-/// 若显式传入仅含 `"none"`，返回空列表以关闭 STUN；空列表时使用 [`DEFAULT_LINK_STUN_SPECS`]。
+/// 整次 STUN 解析的超时上限：超时按解析失败处理，不阻塞启动。
+pub(crate) const STUN_RESOLVE_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// 调用方对 STUN 列表的实际意图。
 ///
-/// STUN 服务器按「名册里 Hub 自带的 STUN → 本机配置 → 内置兜底」这条链取：前两级由调用方（上层的网络 daemon）
-/// 读名册和配置文件后作为 `specs` 传进来；都没有时用 [`DEFAULT_LINK_STUN_SPECS`]。DNS 超时或全部解析失败时回落到
-/// `pa_link` 的 `FALLBACK_STUN_SERVERS`（Cloudflare 公共 STUN 的 IPv4、IPv6 字面量，和默认列表是同一对）。
-pub async fn resolve_stun_servers(specs: &[String]) -> Vec<SocketAddr> {
-    let cleaned: Vec<String> = specs.iter().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
-    if cleaned.len() == 1 && cleaned[0].eq_ignore_ascii_case("none") {
-        return Vec::new();
+/// 不能只凭已装配好的有效列表是否为空来反推：`pamesh daemon` 在用户未配置 `[link].stun` 的默认路径下，
+/// 会把非隧道名册 Hub STUN 与内置 Cloudflare 兜底拼成非空列表；这仍是默认意图，解析超时或空结果要保留兜底地址。
+/// 显式配置的列表必须禁止公共回退，`none` 必须关闭 STUN。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StunListIntent {
+    /// 用户未显式配置 STUN（默认路径）；解析超时或空结果回落到默认兜底地址。
+    Default,
+    /// 用户显式配置了非空 STUN 列表；禁止公共回退，超时或全部失败返回空。
+    Explicit,
+    /// 用户显式写 `none`；不解析，直接关闭 STUN。
+    Disabled,
+}
+
+impl StunListIntent {
+    /// 从用户配置的原始 STUN 列表判定意图；不能把名册 Hub / 默认兜底拼进来的有效列表传进来。
+    pub fn from_specs(specs: &[String]) -> Self {
+        let cleaned: Vec<&str> = specs.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        if cleaned.is_empty() {
+            return Self::Default;
+        }
+        if cleaned.iter().all(|s| s.eq_ignore_ascii_case("none")) {
+            return Self::Disabled;
+        }
+        Self::Explicit
     }
-    let filtered: Vec<String> = cleaned.into_iter().filter(|s| !s.eq_ignore_ascii_case("none")).collect();
-    let own_specs: Vec<String> =
-        if filtered.is_empty() { DEFAULT_LINK_STUN_SPECS.iter().map(|s| (*s).to_owned()).collect() } else { filtered };
+}
+
+/// 解析并校验供 `pa-link` 直连使用的 STUN 地址列表（整次解析 4 秒上限，永不阻塞启动）。
+///
+/// 按输入自身推断意图（兼容 `pamesh netcheck` 与直接库调用）：
+/// - 空列表（含全空白）：走默认路径，使用 [`DEFAULT_LINK_STUN_SPECS`]（内置 Cloudflare 公共 STUN 的 IPv4、IPv6 字面量），
+///   超时或空结果时回落到 `pa_link::direct::srflx::FALLBACK_STUN_SERVERS`（与默认列表同一对）；
+/// - 只含 `"none"`（忽略首尾空白和 ASCII 大小写，可重复）：返回空列表，关闭 STUN；
+/// - 其他非空列表：视为显式自建/指定服务器，**禁止公共回退**。DNS 失败、无结果、解析到 fake-IP（`198.18.0.0/15`）或走分流路由的
+///   地址只丢弃该项（其余合法项照用）；整次解析 4 秒超时或全部失败时返回空列表，绝不追加或改用 Cloudflare 公共 STUN。
+///
+/// 已装配好非空有效列表的调用方（例如 `pamesh daemon` 的默认路径）应改用 [`resolve_stun_servers_for_intent`] 明确意图。
+pub async fn resolve_stun_servers(specs: &[String]) -> Vec<SocketAddr> {
+    resolve_stun_servers_for_intent(specs, StunListIntent::from_specs(specs)).await
+}
+
+/// 按调用方实际意图解析 STUN 地址列表（整次解析 4 秒上限，永不阻塞启动）。
+///
+/// - [`StunListIntent::Default`]：即使 `specs` 已经拼入了非空名册 Hub STUN 与默认兜底，仍按默认路径允许兜底；
+///   超时或空结果返回 `pa_link::direct::srflx::FALLBACK_STUN_SERVERS`；`specs` 为空/全空白/只含 `none` 时使用
+///   [`DEFAULT_LINK_STUN_SPECS`]。
+/// - [`StunListIntent::Explicit`]：忽略 `none` 项后按显式列表解析，禁止公共回退；超时或全部失败返回空列表。
+/// - [`StunListIntent::Disabled`]：不调用解析器，直接返回空列表。
+pub async fn resolve_stun_servers_for_intent(specs: &[String], intent: StunListIntent) -> Vec<SocketAddr> {
     let fallback = pa_link::direct::srflx::FALLBACK_STUN_SERVERS;
-    let resolved = tokio::time::timeout(Duration::from_secs(4), async {
+    resolve_stun_servers_with_timeout(specs, intent, STUN_RESOLVE_TIMEOUT, &fallback, |own_specs, fallback, allow_fallback| async move {
+        #[cfg(feature = "test-hooks")]
+        if let Ok((delay, result)) = STUN_RESOLVER_FOR_TEST.try_with(|resolve| resolve(&own_specs, &fallback, allow_fallback)) {
+            tokio::time::sleep(delay).await;
+            return result;
+        }
         let env = pa_link::SystemNetEnv::new(pa_link::netenv::POLL_EVERY);
         let refs: Vec<&str> = own_specs.iter().map(String::as_str).collect();
-        pa_link::direct::srflx::resolve_stun_servers_with_fallback(&refs, &fallback, &*env).await
+        let policy = if allow_fallback { StunFallbackPolicy::Allow } else { StunFallbackPolicy::Forbid };
+        pa_link::direct::srflx::resolve_stun_servers_with_policy(&refs, &fallback, policy, &*env).await
     })
     .await
-    .unwrap_or_else(|_| fallback.to_vec());
-    if resolved.is_empty() { fallback.to_vec() } else { resolved }
+}
+
+/// 把输入整理成解析器实际要看的列表，并返回是否允许默认兜底；`Disabled` 返回 `None`（不调用解析器）。
+fn prepare_stun_specs(specs: &[String], intent: StunListIntent) -> Option<(Vec<String>, bool)> {
+    if intent == StunListIntent::Disabled {
+        return None;
+    }
+    let filtered: Vec<String> =
+        specs.iter().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none")).collect();
+    match intent {
+        StunListIntent::Default => {
+            let own_specs = if filtered.is_empty() { DEFAULT_LINK_STUN_SPECS.iter().map(|s| (*s).to_owned()).collect() } else { filtered };
+            Some((own_specs, true))
+        }
+        StunListIntent::Explicit => Some((filtered, false)),
+        StunListIntent::Disabled => None,
+    }
+}
+
+/// 策略层的超时与兜底实现（注入实际解析动作，测试用假 DNS / 路由 / 时钟跑同一套判定）。
+///
+/// - `Default`：允许 `fallback`；超时或空结果回落 `fallback`；
+/// - `Explicit`：禁止回退，解析器拿不到回退列表，超时或空结果返回空；
+/// - `Disabled`：直接返回空，不调用解析器。
+pub(crate) async fn resolve_stun_servers_with_timeout<F, Fut>(
+    specs: &[String],
+    intent: StunListIntent,
+    timeout: Duration,
+    fallback: &[SocketAddr],
+    resolve: F,
+) -> Vec<SocketAddr>
+where
+    F: FnOnce(Vec<String>, Vec<SocketAddr>, bool) -> Fut,
+    Fut: Future<Output = Vec<SocketAddr>>,
+{
+    let Some((own_specs, allow_fallback)) = prepare_stun_specs(specs, intent) else {
+        return Vec::new();
+    };
+    let provided_fallback = if allow_fallback { fallback.to_vec() } else { Vec::new() };
+    let on_timeout = if allow_fallback { fallback.to_vec() } else { Vec::new() };
+    let resolved = tokio::time::timeout(timeout, resolve(own_specs, provided_fallback, allow_fallback)).await.unwrap_or(on_timeout);
+    if resolved.is_empty() && allow_fallback { fallback.to_vec() } else { resolved }
+}
+
+#[cfg(feature = "test-hooks")]
+tokio::task_local! {
+    /// 只在当前测试任务内替代实际网络解析，保留上层意图传递、策略判定与超时。
+    #[doc(hidden)]
+    pub static STUN_RESOLVER_FOR_TEST: fn(&[String], &[SocketAddr], bool) -> (Duration, Vec<SocketAddr>);
 }
 
 /// [`crate::Gate`] 的扩展安全选项（M2 人层、M3 验票、幂等配置、派生会话上限、`fwd.tcp` 白名单、`Behind` 宽限期、时钟、直连网络参数）。

@@ -39,7 +39,7 @@ pub struct CommonOpts {
     /// Hub 访问令牌文件（须 0600 常规文件且拒绝符号链接）
     #[arg(long = "token-file", env = "PAMESH_TOKEN_FILE", global = true)]
     pub token_file: Option<PathBuf>,
-    /// 离线恢复/组/人密钥文件（须 0600 常规文件且拒绝符号链接；省略时从 stdin 读）
+    /// 离线恢复/组/人密钥文件（须 0600 常规文件且拒绝符号链接；省略时从 stdin 读，TTY 下自动关闭并恢复回显）
     #[arg(long = "recovery-key-file", global = true)]
     pub recovery_key_file: Option<PathBuf>,
     /// 名册会话（PAR2 默认 `<net_id>/sys/roster`，PAR1 默认 `sys/roster`）
@@ -168,7 +168,7 @@ pub struct InitArgs {
     /// 仅本地生成创世与密钥目录，不立即连接 Hub 发布
     #[arg(long)]
     pub offline: bool,
-    /// 将新生成的恢复/组密钥写入尚未存在的 0600 文件（配合 `--json` 自动化使用，避免混入 stdout）
+    /// 将新生成的恢复/组密钥写入尚未存在的 0600 文件（自动化或无可交互终端时显式指定，秘密不进入输出流）
     #[arg(long = "recovery-key-out")]
     pub recovery_key_out: Option<PathBuf>,
 }
@@ -184,9 +184,9 @@ pub struct JoinInfoArgs {
 /// `pamesh pair` 子命令。
 #[derive(Clone, Debug, Subcommand)]
 pub enum PairCmd {
-    /// 新成员生成身份、输出一次性配对码并等待在册 device 接受
+    /// 新成员生成身份、经交互终端（/dev/tty）输出一次性配对码并等待在册 device 接受
     Join(PairJoinArgs),
-    /// 在册 device（或 --recovery 恢复密钥）从 stdin 读取配对码并完成加成员与欢迎确认
+    /// 在册 device（或 --recovery 恢复密钥）从 stdin 读取配对码并完成加成员与欢迎确认（TTY 下关闭并恢复回显）
     Accept(PairAcceptArgs),
     /// 所有 device 失联时，在新目录中用恢复密钥自举为 device
     Bootstrap(PairBootstrapArgs),
@@ -282,7 +282,7 @@ pub enum RecoverCmd {
     Add(RecoverAddArgs),
     /// 所有 device 丢了：用恢复密钥将本机自举加成 device
     Bootstrap(PairBootstrapArgs),
-    /// 轮换离线恢复密钥（支持单人网全换或 M2 独立轮换组/人密钥）
+    /// 轮换离线恢复密钥（支持单人网全换或 M2 独立轮换组/人密钥；未传 --recovery-key-out 时新密钥只输出到交互终端）
     Rotate(RecoverRotateArgs),
 }
 
@@ -316,7 +316,7 @@ pub struct RecoverRotateArgs {
     /// M2 多人网仅轮换人密钥（op 18 `person_rotate`，需已通过 upgrade 启用）
     #[arg(long = "person-only", conflicts_with = "group_only")]
     pub person_only: bool,
-    /// 将轮换后的新恢复/组/人密钥写入尚未存在的 0600 文件（配合 `--json` 使用）
+    /// 将轮换后的新恢复/组/人密钥写入尚未存在的 0600 文件（自动化或无可交互终端时显式指定，秘密不进入输出流）
     #[arg(long = "recovery-key-out")]
     pub recovery_key_out: Option<PathBuf>,
 }
@@ -595,7 +595,7 @@ pub struct UpgradeVerifyManifestArgs {
 pub enum PersonCmd {
     /// 列出名册中所有人记录及各自名下成员
     List,
-    /// 新增一个人记录（需已声明 op 16 `person_add`，通过 stdin 或 `--recovery-key-file` 提供组密钥）
+    /// 新增一个人记录（需已声明 op 16 `person_add`，通过 stdin 或 `--recovery-key-file` 提供组密钥；未传 --recovery-key-out 时新人密钥只输出到交互终端）
     Add(PersonAddArgs),
     /// 将新成员以指定 `PersonId` 归属加入名册（受 M2 门控，默认通过 stdin 或 `--recovery-key-file` 读人密钥）
     Assign(PersonAssignArgs),
@@ -614,7 +614,7 @@ pub struct PersonAddArgs {
     /// 可选初始信箱 home Hub ID（留空使用名册 home）
     #[arg(long = "home-hub", default_value = "")]
     pub home_hub: String,
-    /// 将现场生成的人密钥写入尚未存在的 0600 文件（配合 `--json` 使用）
+    /// 将现场生成的人密钥写入尚未存在的 0600 文件（自动化或无可交互终端时显式指定，秘密不进入输出流）
     #[arg(long = "recovery-key-out")]
     pub recovery_key_out: Option<PathBuf>,
 }

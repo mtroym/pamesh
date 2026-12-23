@@ -72,11 +72,13 @@ rand = "0.10.4"
 rcgen = { version = "0.13.2", default-features = false, features = ["ring"] }
 ring = "0.17.14"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+rustix = { version = "1.1.6", features = ["termios"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 rustls-acme = { version = "0.15.4", default-features = false, features = ["ring", "tokio", "tower", "webpki-roots", "tls12"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
+signal-hook = "0.4.6"
 snow = "0.10"
 socket2 = { version = "0.6.5", features = ["all"] }
 subtle = "2.6.1"
