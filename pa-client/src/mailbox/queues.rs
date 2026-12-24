@@ -40,6 +40,10 @@ impl Lane {
             return None;
         }
         let m = self.queue.pop_front()?;
+        if self.queue.is_empty() {
+            // 离线攒下的一大批交付完，把峰值时的几百 KiB 空位还掉（`VecDeque` 自己不缩）
+            self.queue.shrink_to(16);
+        }
         if let Some(q) = self.queued.get_mut(&m.conv) {
             *q -= 1;
             if *q == 0 {
@@ -176,5 +180,25 @@ impl DeliveryQueues {
         let mut out = self.sys.resume_overflow(max_queue, max_queue_bytes);
         out.extend(self.biz.resume_overflow(max_queue, max_queue_bytes));
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 积压的一大批交付完以后，队列不留着峰值时的空位。
+    #[test]
+    fn drained_queue_gives_its_memory_back() {
+        let mut q = DeliveryQueues::default();
+        for seq in 1..=4096 {
+            assert!(q.push(Msg { conv: "c".into(), seq, body: vec![0; 8], ..Msg::default() }, 4096, 1 << 20));
+        }
+        for seq in 1..=4096 {
+            assert_eq!(q.pop_next().map(|m| m.seq), Some(seq));
+            q.finish_delivering("c");
+        }
+        let bytes = q.biz.queue.capacity() * size_of::<Msg>();
+        assert!(bytes <= 4 << 10, "空队列还占 {bytes} 字节");
     }
 }

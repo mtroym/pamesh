@@ -15,7 +15,7 @@ use bytes::Bytes;
 use snow::{Builder, HandshakeState, StatelessTransportState};
 use zeroize::Zeroizing;
 
-use crate::consts::{MAX_MSG, NOISE_TAG};
+use crate::consts::NOISE_TAG;
 
 const IK: &str = "Noise_IK_25519_ChaChaPoly_SHA256";
 const IKPSK2: &str = "Noise_IKpsk2_25519_ChaChaPoly_SHA256";
@@ -29,6 +29,10 @@ impl From<snow::Error> for NoiseError {
         NoiseError(e.to_string())
     }
 }
+
+/// 握手消息比载荷最多多这么些字节：第 1 条的临时公钥、加密的静态公钥和两个标签（第 2 条更短）。
+/// 缓冲按实际要用的长度分：对方还没认证就要读第 1 条，不能每来一条都先占满一条最大的消息。
+const HS_OVERHEAD: usize = 32 + 32 + 2 * NOISE_TAG;
 
 fn params(psk: bool) -> snow::params::NoiseParams {
     // 两个常量串都是合法的 Noise 名字，parse 不会失败。
@@ -48,7 +52,7 @@ pub fn initiator_msg1(
         b = b.psk(2, psk)?;
     }
     let mut hs = b.build_initiator()?;
-    let mut buf = vec![0u8; MAX_MSG];
+    let mut buf = vec![0u8; payload.len() + HS_OVERHEAD];
     let n = hs.write_message(payload, &mut buf)?;
     buf.truncate(n);
     Ok((hs, buf))
@@ -56,7 +60,7 @@ pub fn initiator_msg1(
 
 /// 发起方：读第 2 条，返回载荷和传输状态。
 pub fn initiator_msg2(mut hs: HandshakeState, msg2: &[u8]) -> Result<(Vec<u8>, Arc<NoiseTransport>), NoiseError> {
-    let mut buf = vec![0u8; MAX_MSG];
+    let mut buf = vec![0u8; msg2.len()];
     let n = hs.read_message(msg2, &mut buf)?;
     buf.truncate(n);
     let t = hs.into_stateless_transport_mode()?;
@@ -80,7 +84,7 @@ pub fn responder_msg1(secret: &Zeroizing<[u8; 32]>, prologue: &[u8], psk_mode: b
         return Err(NoiseError("msg1 too short".into()));
     }
     let mut hs = Builder::new(params(psk_mode)).local_private_key(&secret[..])?.prologue(prologue)?.build_responder()?;
-    let mut buf = vec![0u8; MAX_MSG];
+    let mut buf = vec![0u8; msg1.len()];
     let n = hs.read_message(msg1, &mut buf)?;
     buf.truncate(n);
     let rs = hs.get_remote_static().ok_or_else(|| NoiseError("no remote static".into()))?;
@@ -96,7 +100,7 @@ impl Responder {
         if let Some(psk) = psk {
             self.hs.set_psk(2, &psk[..])?;
         }
-        let mut buf = vec![0u8; MAX_MSG];
+        let mut buf = vec![0u8; payload.len() + HS_OVERHEAD];
         let n = self.hs.write_message(payload, &mut buf)?;
         buf.truncate(n);
         let t = self.hs.into_stateless_transport_mode()?;
@@ -149,6 +153,7 @@ pub(crate) fn test_keypair() -> (Zeroizing<[u8; 32]>, [u8; 32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::consts::MAX_MSG;
 
     #[test]
     fn ik_roundtrip_and_static_key_visible() {
@@ -168,6 +173,27 @@ mod tests {
         assert_eq!(&ti.open(&c2).unwrap()[..], b"pong");
         // 重放同一条：nonce 不对，解不开
         assert!(tr.open(&c).is_err());
+    }
+
+    /// 握手的四块缓冲都跟消息一样大，不按最大的消息分。
+    #[test]
+    fn handshake_buffers_fit_the_message() {
+        let (si, _) = test_keypair();
+        let (sr, pr) = test_keypair();
+        let fits = |b: &Vec<u8>| b.capacity() <= b.len() + HS_OVERHEAD;
+        for (n, psk) in [(0, false), (300, false), (300, true), (60_000, true)] {
+            let (p, k) = (vec![7u8; n], psk.then(|| Zeroizing::new([1u8; 32])));
+            let (hs, m1) = initiator_msg1(&si, &pr, b"p", k.as_ref(), &p).unwrap();
+            let r = responder_msg1(&sr, b"p", psk, &m1).unwrap();
+            assert!(r.payload == p && fits(&r.payload) && fits(&m1), "第 1 条，载荷 {n}");
+            let (m2, _) = r.msg2(k.as_ref(), &p).unwrap();
+            let (p2, _) = initiator_msg2(hs, &m2).unwrap();
+            assert!(p2 == p && fits(&p2) && fits(&m2), "第 2 条，载荷 {n}");
+        }
+        // 缓冲不再固定成最大的消息，超过 65535 字节的照样不许发
+        for (n, ok) in [(MAX_MSG - HS_OVERHEAD, true), (MAX_MSG - HS_OVERHEAD + 1, false), (MAX_MSG, false)] {
+            assert_eq!(initiator_msg1(&si, &pr, b"p", None, &vec![7u8; n]).is_ok(), ok, "载荷 {n}");
+        }
     }
 
     #[test]

@@ -82,6 +82,11 @@ pub(crate) use crate::{
     sock::listen,
 };
 
+/// Hub 最多开几条 tokio 工作线程（核少的机器按核数）。tokio 默认每核一条，每条的栈一直占着内存；
+/// 实测（回环、明文、12 路并发）4 条的转发吞吐和 10 条一样，2 条会慢。
+/// 要更多就设 `TOKIO_WORKER_THREADS`。
+const MAX_WORKERS: usize = 4;
+
 /// 以指定命令行参数切片运行 `pa-hub`（供单一二进制 `pamesh` 的 `hub-worker` 入口复用；`args` 首项为程序名）。
 pub fn run_from_args<I, T>(args: I) -> ExitCode
 where
@@ -97,7 +102,11 @@ where
         }
     };
     sock::raise_nofile();
-    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+    let mut rt = tokio::runtime::Builder::new_multi_thread();
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+        rt.worker_threads(std::thread::available_parallelism().map_or(MAX_WORKERS, |n| n.get().min(MAX_WORKERS)));
+    }
+    let rt = match rt.enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("pa-hub: {e}");

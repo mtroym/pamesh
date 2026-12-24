@@ -89,6 +89,7 @@ pub struct Segment {
     pub close_code: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub close_reason: Option<String>,
+    /// 这段会话一共量到几个心跳；下面三个数只按最近 512 个算
     pub pings: usize,
     pub rtt_p50: f64,
     pub rtt_p95: f64,
@@ -103,8 +104,8 @@ pub(crate) const CLOSE_WAIT: Duration = Duration::from_secs(3);
 const OUT_QUEUE: usize = 256;
 /// 留给切换判定的最近心跳个数。
 const LIVE_WINDOW: usize = 8;
-/// 留给这段会话总结的心跳样本上限。
-const MAX_RTTS: usize = 20000;
+/// 留给这段会话总结的心跳样本个数：满了覆盖最老的。会话可以挂几个星期，样本不能跟着一直攒。
+const MAX_RTTS: usize = 512;
 
 #[derive(Clone)]
 pub(crate) struct SessCfg {
@@ -120,11 +121,25 @@ pub(crate) struct SessCfg {
 struct State {
     colo: String,
     caps: Vec<String>,
+    /// 最近 `MAX_RTTS` 个心跳的往返时间
     rtts: Vec<f64>,
+    /// 一共记过几个
+    pings: usize,
     /// 最近 `LIVE_WINDOW` 个心跳（超时的记惩罚值），给切换判定用
     recent: VecDeque<f64>,
     segment: Option<Segment>,
     close_reason: Option<Cause>,
+}
+
+impl State {
+    fn push_rtt(&mut self, rtt: f64) {
+        if self.rtts.len() < MAX_RTTS {
+            self.rtts.push(rtt);
+        } else {
+            self.rtts[self.pings % MAX_RTTS] = rtt;
+        }
+        self.pings += 1;
+    }
 }
 
 pub(crate) struct Session {
@@ -261,7 +276,7 @@ impl Session {
                 err: err.map(|e| redact(&e)),
                 close_code: close.as_ref().map(|c| c.0),
                 close_reason: close.map(|c| c.1),
-                pings: st.rtts.len(),
+                pings: st.pings,
                 rtt_p50: p50,
                 rtt_p95: p95,
                 rtt_max: pmax,
@@ -452,10 +467,8 @@ async fn run(s: Arc<Session>, ws: Ws, hello: String, mut out: mpsc::Receiver<Str
                     continue; // 超时以后才到的旧回复
                 }
                 let rtt = ms(at.elapsed());
-                if let Ok(mut st) = s.st.lock()
-                    && st.rtts.len() < MAX_RTTS
-                {
-                    st.rtts.push(rtt);
+                if let Ok(mut st) = s.st.lock() {
+                    st.push_rtt(rtt);
                 }
                 s.push_recent(rtt);
                 last_rtt = Some(rtt);
@@ -478,5 +491,23 @@ async fn run(s: Arc<Session>, ws: Ws, hello: String, mut out: mpsc::Receiver<Str
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 会话挂再久，心跳样本也只占固定的内存；个数照实报，样本是最近的那些。
+    #[test]
+    fn rtt_samples_stay_bounded() {
+        let mut st = State::default();
+        for i in 0..MAX_RTTS * 40 + 3 {
+            st.push_rtt(i as f64);
+        }
+        assert_eq!(st.pings, MAX_RTTS * 40 + 3);
+        assert!(st.rtts.capacity() * size_of::<f64>() <= 4 << 10, "占了 {} 个", st.rtts.capacity());
+        let oldest = st.rtts.iter().copied().fold(f64::INFINITY, f64::min);
+        assert_eq!(oldest, (MAX_RTTS * 39 + 3) as f64);
     }
 }
