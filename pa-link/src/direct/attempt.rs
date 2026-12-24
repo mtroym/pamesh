@@ -35,7 +35,7 @@ use crate::wire::json::CandKind;
 /// 尝试表（每个 `LinkHost` 一个）。
 pub struct AttemptTable {
     cfg: AttemptCfg,
-    /// 装箱：一个尝试两千多字节，直接放在表里的话，一阵并发的尝试过去以后空表还占着几十 KiB。
+    /// 装箱：一个尝试近 4 KB，直接放在表里的话，一阵并发的尝试过去以后空表还占着上百 KiB。
     by_a: HashMap<[u8; 8], Box<Attempt>>,
     by_pair: HashMap<(String, Fpr), [u8; 8]>,
     n_init: usize,
