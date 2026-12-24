@@ -326,9 +326,14 @@ impl AsyncWrite for Sock {
         Poll::Ready(Ok(()))
     }
 
-    /// 和 tokio 的 TcpStream 一样：shutdown(SHUT_WR)，发 FIN。
+    /// 和 tokio 的 TcpStream 一样：shutdown(SHUT_WR)，发 FIN；已经关过写的再关也算成功。hyper 发完
+    /// `Connection: close` 的响应会先关一次，linger 再关一次，macOS 第二次报 `ENOTCONN`：当成出错的话 linger 就不等了，
+    /// `Sock` 看发送队列不空直接 RST，对方收不全响应。
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(socket2::SockRef::from(&*self.tcp).shutdown(std::net::Shutdown::Write))
+        Poll::Ready(match socket2::SockRef::from(&*self.tcp).shutdown(std::net::Shutdown::Write) {
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
+            r => r,
+        })
     }
 }
 

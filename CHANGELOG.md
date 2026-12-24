@@ -55,6 +55,10 @@
   长时间不断的 Hub 会话只留最近 512 个心跳样本（会话总结里 `pings` 仍是总数，`rtt_*` 按留下的样本算），信箱积压交付完就释放队列。
   25 个对端经 Relay 空闲时，守护进程的物理内存占用（macOS `footprint`）从约 8.2 MiB 降到约 4.8 MiB，吞吐不变；传过大消息的连接，缓冲会长到一百多 KiB，断开才放。
 
+### 修复
+
+- 跑在 macOS 上的 Hub 发完 `Connection: close` 的响应不再把连接 RST 掉：以前对方可能收不全，或者读到 `connection reset`。
+
 ### 文档
 
 - [README](README.md) 和 [安装指南](docs/install.md) 提供中英文源码构建和安装步骤，标明预编译包尚未发布。
