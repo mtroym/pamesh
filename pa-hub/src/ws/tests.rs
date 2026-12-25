@@ -57,6 +57,9 @@ type Client = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
 
 /// 连上一条 WebSocket：服务端这头的 `Wire`、读端、`Ctl` 交给测试（升级后的回调什么都不做），客户端接收缓冲设成
 /// `rcvbuf`。监听的收发缓冲设小（8 KiB）：对方不读时，写到一半的帧很快就留在 tungstenite 的写缓冲里。
+///
+/// macOS 上 `rcvbuf` 要靠 `squeeze_peers` 才算数，不然对方不读也先收下三百多 KB，下面的大帧一下就写完了。发送缓冲别改大：
+/// 有的用例关连接以后还要对方读全（见 `squeeze_peers`）。
 async fn ws_pair(rcvbuf: u32) -> (Arc<Wire>, SplitStream<WebSocket>, Ctl, Client) {
     use axum::extract::Extension;
     let (tx, mut got) = tokio::sync::mpsc::unbounded_channel();
@@ -78,6 +81,7 @@ async fn ws_pair(rcvbuf: u32) -> (Arc<Wire>, SplitStream<WebSocket>, Ctl, Client
     sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let ln = sock.listen(16).unwrap();
     let addr = ln.local_addr().unwrap();
+    crate::testutil::squeeze_peers(addr);
     let tasks = tokio_util::task::TaskTracker::new();
     let pools = crate::linger_pools(&crate::linger::Pool::authed(), &crate::LOCAL, &tasks);
     tokio::spawn(crate::run_http(ln, app, CancellationToken::new(), None, crate::LOCAL, pools, tasks));
@@ -91,6 +95,9 @@ async fn ws_pair(rcvbuf: u32) -> (Arc<Wire>, SplitStream<WebSocket>, Ctl, Client
 
 /// 对方发完关闭帧就不读了，回给它的关闭帧（排在写到一半的一帧后面）连着 `WRITE_TIMEOUT` 写不出去：
 /// `ack_close` 定成中止，关 socket 时直接 RST、不 linger（去掉这个 abort 的变异原来没有测试抓得到）。
+///
+/// 时间从开始等算起就准，macOS 上也不用 `testutil::SinceProgress`：客户端读完握手才开始写大帧，之后一个字节都没读，
+/// 内核不会过几秒再替它多收一点（写满以后又读过几个字节才会）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ack_close_aborts_when_reply_stalls() {
     let (wire, mut rx, ctl, mut c) = ws_pair(2048).await;
@@ -148,7 +155,7 @@ async fn close_frame_waits_behind_backlog_while_peer_reads() {
     // 写一帧大的、对方还没开始读：300 毫秒没进展就放弃，剩下的留在 tungstenite 的写缓冲里
     let big = Message::Binary(Bytes::from(vec![7u8; BACKLOG]));
     assert_eq!(wire.send(big, Duration::from_millis(300)).await, Err(SendErr::Timeout));
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let chunk = {
         let (me, hub) = (c.get_ref().local_addr().unwrap().port(), c.get_ref().peer_addr().unwrap().port());
         let (tx, _) = crate::sock::queues(hub, me).expect("Hub 这头的连接");
@@ -156,7 +163,7 @@ async fn close_frame_waits_behind_backlog_while_peer_reads() {
         eprintln!("大帧写不动时内核里攒着：Hub 发送队列 {tx}、客户端接收队列 {rx}");
         ((10 + BACKLOG).saturating_sub(tx + rx) / 80).max(256)
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let chunk = 1024;
     let reader = tokio::spawn(async move {
         let (mut got, mut buf) = (Vec::new(), vec![0u8; chunk]);
@@ -219,8 +226,8 @@ async fn control_frame_priority_overtakes_bulk_writes() {
     assert!(pos < 40, "控制帧排在全部 40 条大推送之后（位置 {pos}），未生效优写");
 }
 
-/// 同上，顺序是摆好的，不靠时间。上面那份睡 5 毫秒再发控制帧，macOS 的内核一次收得下几百 KB，40 条大帧常常已经写完，没有东西
-/// 可以插队；而且写锁本来就先来先得，只看一个控制帧排第几，去掉推送的让步（`wait_for_ctl`）也照过。
+/// 同上，顺序是摆好的，不靠时间。上面那份睡 5 毫秒再发控制帧，那时大帧要是已经写完，就没有东西可以插队；而且写锁本来就
+/// 先来先得，只看一个控制帧排第几，去掉推送的让步（`wait_for_ctl`）也照过。
 ///
 /// 这里推送的总量远超两头内核装得下的，客户端先不读，等推送卡在某一条上（它拿着写锁），再依次排上控制帧、另一条大帧、控制帧，
 /// 然后才读：两个控制帧都要紧跟在卡住的那条后面。后到的控制帧越过先到的大帧，靠的只能是让步。
