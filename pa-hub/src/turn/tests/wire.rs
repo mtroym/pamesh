@@ -253,8 +253,11 @@ impl UdpCli {
 
 // —— 把服务端到某个 TCP 客户端的下行写堵住 ——
 
-/// 不读的 TCP 客户端在连接前设的 `SO_RCVBUF`（Linux 记账翻倍成 8 KiB）。服务端这一侧的发送缓冲继承监听上设的 `SOCK_BUF`，
-/// 同样锁定、不自动调大，所以两端内核一共只能吞下几十 KB（远端 5.15 内核实测约 40 KB），和宿主机的 `tcp_rmem` 无关。
+/// 不读的 TCP 客户端在连接前设的 `SO_RCVBUF`（Linux 记账翻倍成 8 KiB）。服务端这一侧的发送缓冲等于监听上设的 `SOCK_BUF`：Linux 上
+/// 接受的连接继承，macOS 上由 `sock::inherit_send_buf` 补设（只补发送缓冲）。
+///
+/// Linux 上两端都锁定、不自动调大，所以内核一共只能吞下几十 KB（远端 5.15 内核实测约 40 KB），和宿主机的 `tcp_rmem` 无关。
+/// macOS 上连接前设的接收缓冲不算数，连上以后又变回三百多 KB，吞下的要多得多。
 const MIN_RCVBUF: u32 = 4096;
 
 /// 往中继地址 `ra` 持续灌 1200 字节的媒体，直到 `done` 成立；返回灌了多少个包。每批 8 个、批间 5 ms，名义约 1.9 MB/s，
@@ -715,8 +718,9 @@ async fn relay_unpermitted_flood_keeps_permitted_downlink() {
             got
         })
     };
+    // 先灌后放行的时候这句立刻成立：早就灌够了
     t.until("无权限洪泛打起来了（no_perm 涨上来）", |s| s.n.get(C::NoPerm) >= 8 * BATCH).await;
-    // 洪泛期间 B 每 2ms 往 A 发一个（B 的中继 → A 的中继 → A）
+    // B 每 2ms 往 A 发一个（B 的中继 → A 的中继 → A）。Linux 上这时还在灌，macOS 上已经停了
     for i in 0..LEGIT {
         b.send_ind(ra, format!("legit-{i:04}").as_bytes()).await;
         tokio::time::sleep(Duration::from_millis(2)).await;
@@ -725,7 +729,7 @@ async fn relay_unpermitted_flood_keeps_permitted_downlink() {
         Some(r) => r,
         None => finish_flood().await,
     };
-    // 有权限的 LEGIT 个在灌够之前就发完了。收齐了读任务自己退出；10 秒只是兜底：真丢了的包永远不会到，到点叫停
+    // 有权限的 LEGIT 个这时都发完了。收齐了读任务自己退出；10 秒只是兜底：真丢了的包永远不会到，到点叫停
     let got = match tokio::time::timeout(Duration::from_secs(10), &mut reader).await {
         Ok(r) => r.unwrap(),
         Err(_) => {
