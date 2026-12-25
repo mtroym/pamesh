@@ -96,8 +96,9 @@ async fn ws_pair(rcvbuf: u32) -> (Arc<Wire>, SplitStream<WebSocket>, Ctl, Client
 /// 对方发完关闭帧就不读了，回给它的关闭帧（排在写到一半的一帧后面）连着 `WRITE_TIMEOUT` 写不出去：
 /// `ack_close` 定成中止，关 socket 时直接 RST、不 linger（去掉这个 abort 的变异原来没有测试抓得到）。
 ///
-/// 时间从开始等算起就准，macOS 上也不用 `testutil::SinceProgress`：客户端读完握手才开始写大帧，之后一个字节都没读，
-/// 内核不会过几秒再替它多收一点（写满以后又读过几个字节才会）。
+/// 时间从最后一次进展算起（`testutil::SinceProgress`），不从开始等算起。macOS 的内核有时过约 5 秒再替不读的对方多收几个字节，
+/// 写超时从那时重新计时，从开始等算起就要 15–16 秒。这里客户端读完握手才开始写大帧，很少碰上（同时连 400 条，一条没有），
+/// 但不能当成没有；写满以后再读一次，条条都有。`SinceProgress` 只在调 `elapsed` 时看一眼，所以要边等边调。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ack_close_aborts_when_reply_stalls() {
     let (wire, mut rx, ctl, mut c) = ws_pair(2048).await;
@@ -105,9 +106,16 @@ async fn ack_close_aborts_when_reply_stalls() {
     let big = Message::Binary(Bytes::from(vec![7u8; 128 << 10]));
     assert_eq!(wire.send(big, Duration::from_millis(300)).await, Err(SendErr::Timeout));
     c.send(TMsg::Close(None)).await.unwrap();
-    let t0 = TInstant::now();
-    let r = read_msg(&mut rx, &wire, Duration::from_secs(30), 1 << 20).await;
-    let took = t0.elapsed();
+    let mut idle = crate::testutil::SinceProgress::new(c.get_ref());
+    let read = read_msg(&mut rx, &wire, Duration::from_secs(30), 1 << 20);
+    tokio::pin!(read);
+    let r = loop {
+        tokio::select! {
+            r = &mut read => break r,
+            _ = tokio::time::sleep(Duration::from_millis(20)) => idle.elapsed(),
+        };
+    };
+    let took = idle.elapsed();
     let Err(e) = r else { panic!("应读到关闭帧") };
     assert_eq!((e.code(), e.text()), (1005, ReadErr::Closed(1005, String::new()).text()));
     assert_eq!(ctl.how(), How::Abort, "回给对方的关闭帧 {took:?} 写不出去，应定成中止");
