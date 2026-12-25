@@ -269,7 +269,7 @@ struct TestHub {
 }
 
 impl TestHub {
-    /// 起一个 Hub。监听 socket 的收发缓冲都设小（接受的连接继承它们）：对方不读时内核里攒不了多少下行，
+    /// 起一个 Hub。监听 socket 的收发缓冲都设小（接受的连接跟着小，见 `sock::SOCK_BUF`）：对方不读时内核里攒不了多少下行，
     /// 对方灌数据时也攒不了多少上行（不然灌完了 Hub 还没读到，读的时候 pong 又能一个个及时发出去），
     /// 测得出 Hub 自己的写缓冲。
     async fn start() -> TestHub {
@@ -415,8 +415,12 @@ async fn ping_flood_does_not_grow_write_buffer() {
     assert!(bad.is_empty(), "写缓冲没有上限（或者一个 pong 都没回）：{bad:#?}");
 }
 
-/// 监听 socket 上设了收发缓冲（Linux 上 getsockopt 返回设的两倍，macOS 原样），
-/// 接受的连接继承它们。不设的话是系统默认（macOS 128 KiB，Linux 发送 16 KiB、接收 128 KiB），对不上。
+/// 监听 socket 上设了收发缓冲（Linux 上 getsockopt 返回设的两倍，macOS 原样）。不设的话是系统默认
+/// （macOS 128 KiB，Linux 发送 16 KiB、接收 128 KiB），对不上。接受的连接也要是这个大小：
+/// - Linux 的内核让连接继承，直接 accept 一条来看；
+/// - macOS 的内核按 MSS 重新算，靠 `sock::inherit_send_buf` 补设，所以要看真的走过 `run_http` 的连接（TURN 的 TCP 口在
+///   `turn_listen_follows_serve` 里看）。两种大小的监听都看：写死 `SOCK_BUF` 的话 8 KiB 那个对不上。只查发送缓冲：
+///   接收缓冲补设以后内核收下的反而更多，故意没设，读回来是内核自己定的约 320 KB，等不了监听的值。
 #[tokio::test]
 async fn listeners_set_socket_buffers() {
     let ln = listen("127.0.0.1:0").await.unwrap();
@@ -424,9 +428,21 @@ async fn listeners_set_socket_buffers() {
     let (snd, rcv) = sizes(socket2::SockRef::from(&ln));
     let ok = |n: usize| n == SOCK_BUF as usize || n == 2 * SOCK_BUF as usize;
     assert!(ok(snd) && ok(rcv), "监听：发送 {snd}、接收 {rcv}");
-    let _c = tokio::net::TcpStream::connect(ln.local_addr().unwrap()).await.unwrap();
-    let (a, _) = ln.accept().await.unwrap();
-    assert_eq!(sizes(socket2::SockRef::from(&a)), (snd, rcv), "接受的连接应继承监听的缓冲");
+    #[cfg(target_os = "linux")]
+    {
+        let _c = tokio::net::TcpStream::connect(ln.local_addr().unwrap()).await.unwrap();
+        let (a, _) = ln.accept().await.unwrap();
+        assert_eq!(sizes(socket2::SockRef::from(&a)), (snd, rcv), "接受的连接应继承监听的缓冲");
+    }
+    #[cfg(target_os = "macos")]
+    for (h, want) in [(TestHub::start_prod().await, SOCK_BUF as usize), (TestHub::start().await, 8 << 10)] {
+        // 握手的响应回来了，Hub 一定已经走过 accept 之后的那几步
+        let c = h.dial("/hub").await;
+        let (snd, _) = sock::conn_bufs(h.addr.port(), c.get_ref().local_addr().unwrap().port()).expect("Hub 手上的连接");
+        assert_eq!(snd, want, "Hub 手上的连接的发送缓冲应等于监听的");
+        drop(c);
+        h.stop().await;
+    }
     // IPv6 也走同一条路（本机没有 IPv6 回环就算了）
     if let Ok(l6) = listen("[::1]:0").await {
         let (snd, rcv) = sizes(socket2::SockRef::from(&l6));
@@ -2025,6 +2041,12 @@ async fn turn_listen_follows_serve() {
     let mut r = [0u8; 40];
     tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut r)).await.unwrap().unwrap();
     assert_eq!(crate::testutil::stun_parse_resp(&r), Some((tx, s.local_addr().unwrap())));
+    // TURN 的 TCP 口接受的连接，发送缓冲也要等于监听的（`listeners_set_socket_buffers` 看的是 HTTP 那条路）
+    #[cfg(target_os = "macos")]
+    {
+        let (snd, _) = sock::conn_bufs(free.port(), s.local_addr().unwrap().port()).expect("TURN 手上的连接");
+        assert_eq!(snd, SOCK_BUF as usize, "TURN 手上的 TCP 连接的发送缓冲应等于监听的");
+    }
     drop(s);
     // 被占的那个只是 UDP 没开，Hub 照常
     use futures_util::SinkExt;

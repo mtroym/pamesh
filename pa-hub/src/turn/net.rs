@@ -463,6 +463,8 @@ async fn tcp_accept(sh: Arc<Shared>, ln: TcpListener) {
             }
         };
         crate::tune(&s);
+        #[cfg(not(target_os = "linux"))]
+        crate::sock::inherit_send_buf(&ln, &s);
         let _ = socket2::SockRef::from(&s).set_linger(Some(Duration::ZERO));
         let rx = {
             let mut g = sh.lock();

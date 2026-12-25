@@ -232,6 +232,8 @@ pub(crate) async fn run_http(
             None => None,
         };
         sock::tune(&tcp);
+        #[cfg(not(target_os = "linux"))]
+        sock::inherit_send_buf(&ln, &tcp);
         let tcp = sock::Sock::new(tcp);
         tcp.ctl().track(conns.token());
         let ing = Ingress { direct: tls.is_some(), peer, ctl: tcp.ctl().clone() };
