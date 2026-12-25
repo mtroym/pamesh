@@ -382,13 +382,18 @@ async fn slow_reader_pinging_gets_4412() {
     drop(i);
 }
 
-/// 起一个监听 socket 收发缓冲都很小的 Relay（接受的连接继承）：对方不读时内核里攒不了多少。
+/// 起一个监听 socket 收发缓冲都很小的 Relay：对方不读时内核里攒不了多少。
+///
+/// Linux 上接受的连接继承这两个值。macOS 上不继承：发送缓冲由 Hub 接受以后补设，接收缓冲仍由系统定；客户端 connect 之前设的
+/// 接收缓冲也要先调 `squeeze_peers` 才管用，不然不读的一方能收下三百多 KB，一条消息一下就写完了。
 async fn start_small(cfg: Cfg) -> Hub {
     let sock = tokio::net::TcpSocket::new_v4().unwrap();
     sock.set_send_buffer_size(8 << 10).unwrap();
     sock.set_recv_buffer_size(8 << 10).unwrap();
     sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    start_on(sock.listen(1024).unwrap(), cfg).await
+    let ln = sock.listen(1024).unwrap();
+    crate::testutil::squeeze_peers(ln.local_addr().unwrap());
+    start_on(ln, cfg).await
 }
 
 /// 收发缓冲都很小的客户端（慢读的那一边）。
@@ -421,6 +426,9 @@ async fn pair_slow_i(h: &Hub) -> (Rv, Client, Client) {
 /// 一个窗口，约 20 KB/s）；r 转一条 65535 字节过来。Hub 这边收发缓冲 8 KiB（`start_small`），内核里放得下的
 /// 二十来 KB，`write`（1 秒）里 i 又读走二十来 KB，原来按总时长算一帧 65 KB 写不完、两边 4412。
 /// 现在 i 一直在读、一直有进展，整条送到，r 不收到 4412。
+///
+/// macOS 上每次读空的话，0.4 秒就写完了，谈不上慢；改成每次最多读 4 KiB（`slow_read`），转发约 2 秒写完，仍是 `write` 的两倍，
+/// 两次进展之间不到半秒。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_but_reading_relay_gets_whole_message() {
     use tokio::io::AsyncReadExt;
@@ -431,7 +439,7 @@ async fn slow_but_reading_relay_gets_whole_message() {
     r.send(TMsg::Binary(Bytes::from(vec![7u8; MAX_MSG]))).await.unwrap();
     // 绕过 tungstenite 直接读：帧头 4 字节（0x82、126、长度 16 位）加 65535 字节
     let want = 4 + MAX_MSG;
-    let (mut got, mut buf) = (Vec::new(), vec![0u8; 64 << 10]);
+    let (mut got, mut buf) = (Vec::new(), vec![0u8; crate::testutil::slow_read(4 << 10)]);
     while got.len() < want {
         let n = tokio::time::timeout(Duration::from_secs(3), i.get_mut().read(&mut buf)).await.expect("3 秒读不到").unwrap();
         assert!(n > 0, "读到 {} 字节时被断开", got.len());
@@ -448,7 +456,7 @@ async fn slow_but_reading_relay_gets_whole_message() {
 
 /// 转发写不出去（i 一个字节都不读）：`write` 内没有进展，两边 4412，r 收到关闭帧；
 /// i 的关闭帧排在没写完的那条后面、写不出去，所以直接断：Hub 定下 4412 的同时就 RST 掉 i（原来
-/// 还要再等关闭帧写超时）。Linux 上 i 收到 RST，Hub 的端口上不留攥着数据的孤儿（原来照常关 fd，FIN 排在数据后面，
+/// 还要再等关闭帧写超时）。i 收到 RST；Linux 上还查 Hub 的端口上不留攥着数据的孤儿（原来照常关 fd，FIN 排在数据后面，
 /// 成了靠零窗口探测活着的 FIN_WAIT1）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deaf_relay_side_gets_rst() {
@@ -466,6 +474,20 @@ async fn deaf_relay_side_gets_rst() {
     // r 回关闭帧（tungstenite 下一次读的时候才发出去）、读到 Hub 关连接：r 这条正常走完关闭握手，不和下面查孤儿
     // 赶在一起（Hub 发的 FIN 在等 r 的延迟确认时，发送队列里也是 1）
     assert_eq!(next(&mut r, Duration::from_secs(5)).await, Got::Eof);
+    // macOS 上没有 /proc，查不了 Hub 的端口上有没有孤儿；i 直接收到 RST 这一点照样要查
+    #[cfg(not(target_os = "linux"))]
+    {
+        let MaybeTlsStream::Plain(tcp) = i.get_ref() else { unreachable!() };
+        let t = Instant::now();
+        let err = loop {
+            if let Some(e) = tcp.take_error().unwrap() {
+                break e;
+            }
+            assert!(t.elapsed() < Duration::from_secs(2), "4412 时读得慢的那一边应直接收到 RST，不再写关闭帧干等");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(err.raw_os_error(), Some(libc::ECONNRESET), "{err}");
+    }
     #[cfg(target_os = "linux")]
     {
         let MaybeTlsStream::Plain(tcp) = i.get_ref() else { unreachable!() };
@@ -504,7 +526,7 @@ async fn idle_waits_for_forward_in_flight() {
     r.send(TMsg::Binary(Bytes::from(vec![7u8; MAX_MSG]))).await.unwrap();
     let rr = tokio::spawn(async move { (next(&mut r, Duration::from_secs(15)).await, t0.elapsed()) });
     let want = 4 + MAX_MSG;
-    let (mut got, mut buf) = (Vec::new(), vec![0u8; 64 << 10]);
+    let (mut got, mut buf) = (Vec::new(), vec![0u8; crate::testutil::slow_read(4 << 10)]);
     while got.len() < want {
         let n = tokio::time::timeout(Duration::from_secs(3), i.get_mut().read(&mut buf)).await.expect("3 秒读不到").unwrap();
         assert!(n > 0, "读到 {} 字节时被断开", got.len());
