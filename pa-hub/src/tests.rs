@@ -422,6 +422,35 @@ async fn ws_dial(addr: SocketAddr, path_q: &str, rcvbuf: u32) -> tokio_tungsteni
     tokio_tungstenite::client_async(url, tcp).await.unwrap_or_else(|e| panic!("{path_q}: {e}")).0
 }
 
+/// `testutil::SinceProgress`：`new` 以前就收下的不算进展，不然第一次看得晚（机器卡了一下），量出来就偏短，下限误挂；
+/// `new` 以后对方的内核又收下字节，从那时重新算。
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn since_progress_counts_from_new() {
+    let ln = small_listener();
+    let c = tokio::net::TcpStream::connect(ln.local_addr().unwrap()).await.unwrap();
+    let (mut s, _) = ln.accept().await.unwrap();
+    let (hub, me) = (ln.local_addr().unwrap().port(), c.local_addr().unwrap().port());
+    // 写 100 字节，等对方的内核收下，一共 `held`
+    let mut feed = async |held: usize| {
+        s.write_all(&[7u8; 100]).await.unwrap();
+        let t = std::time::Instant::now();
+        while sock::queues(me, hub).unwrap().1 < held {
+            assert!(t.elapsed() < Duration::from_secs(5), "对方的内核没收下");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    feed(100).await;
+    let mut quiet = crate::testutil::SinceProgress::new(&c);
+    let wait = Duration::from_millis(300);
+    tokio::time::sleep(wait).await;
+    let first = quiet.elapsed();
+    assert!(first >= wait, "`new` 以前收下的被当成了进展：过了 {wait:?}，量出来 {first:?}");
+    feed(200).await;
+    let again = quiet.elapsed();
+    assert!(again < wait, "又收下了字节，应从这时重新算：量出来 {again:?}");
+}
+
 /// 回归：客户端一直发 ping、一个字节都不读。每个 ping 都要回 pong，tungstenite 默认不限写缓冲，
 /// pong 全排在 Hub 的内存里（实测一条连接 2 秒 122 MB）。/hub、/ws、/relay 三处升级都要设写缓冲上限：
 /// 灌 N 个 ping 之后开始读，收到的 pong 只能是上限加内核缓冲那么多，不能是 N 个。

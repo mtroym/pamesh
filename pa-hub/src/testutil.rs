@@ -99,13 +99,18 @@ pub(crate) struct SinceProgress {
 
 impl SinceProgress {
     pub(crate) fn new(c: &tokio::net::TcpStream) -> SinceProgress {
-        let last = std::time::Instant::now();
         #[cfg(not(target_os = "macos"))]
         let _ = c;
+        // 已经收下的先记下来，只有之后再长的才算进展
+        #[cfg(target_os = "macos")]
+        let (me, hub) = (c.local_addr().unwrap().port(), c.peer_addr().unwrap().port());
+        #[cfg(target_os = "macos")]
+        let held = crate::sock::queues(me, hub).map_or(0, |q| q.1);
+        let last = std::time::Instant::now();
         SinceProgress {
             last,
             #[cfg(target_os = "macos")]
-            peer: (last, c.local_addr().unwrap().port(), c.peer_addr().unwrap().port(), 0),
+            peer: (last, me, hub, held),
         }
     }
 
