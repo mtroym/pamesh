@@ -820,14 +820,19 @@ async fn fill_conv_at(addr: SocketAddr, conv: &str, n: usize, body_len: usize) {
 ///   加上每秒看一次的粒度，最晚约 12 秒）。Linux 上它收到 RST，Hub 的端口上不留攥着数据的孤儿。
 ///
 /// 慢的每次都读空（一次读 64 KiB）：每次读完内核都通告整个窗口，Hub 马上发出一个窗口、对方确认，进展每 4 秒一次，
-/// 不靠零窗口探测（它的间隔按指数退避）。慢的连接一直攥在手里，查完连接数才关：关早了 Hub 马上看到 RST、摘掉它，
-/// 连接数就少了一条（之前这里先让读的任务结束、丢掉了连接再数，和 Hub 处理 RST 赛跑，时过时挂）。
+/// 不靠零窗口探测（它的间隔按指数退避）。macOS 上窗口再小也有约 18 KB，一次读空就不慢了：一次只读 8 KiB，正好每次都让
+/// Hub 看到一次进展（`testutil::squeeze_peers`、`slow_read`）；头 10 秒读走 24 KB，加上内核压着的约 53 KB，仍然不到一帧。
+///
+/// 慢的连接一直攥在手里，查完连接数才关：关早了 Hub 马上看到 RST、摘掉它，连接数就少了一条（之前这里先让读的任务结束、
+/// 丢掉了连接再数，和 Hub 处理 RST 赛跑，时过时挂）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn push_write_timeout_counts_progress() {
     use futures_util::SinkExt;
     use tokio::io::AsyncReadExt;
     const HOLD: Duration = Duration::from_secs(22);
-    let h = TestHub::start_prod().await;
+    let ln = listen("127.0.0.1:0").await.unwrap();
+    crate::testutil::squeeze_peers(ln.local_addr().unwrap());
+    let h = TestHub::start_on(ln).await;
     fill_conv(&h, "r6/backlog", 6).await;
     // 发布者的连接先走完，下面数连接数才只数两个订阅者
     let t = std::time::Instant::now();
@@ -843,7 +848,7 @@ async fn push_write_timeout_counts_progress() {
     deaf.send(TMsg::Text(hello("r6-deaf").into())).await.unwrap();
     let reader = tokio::spawn(async move {
         // 绕过 tungstenite 直接读 socket：每 4 秒读空一次接收缓冲。连接还给调用方，由它决定什么时候关
-        let (mut got, mut buf) = (0usize, vec![0u8; 64 << 10]);
+        let (mut got, mut buf) = (0usize, vec![0u8; crate::testutil::slow_read(8 << 10)]);
         while t0.elapsed() < HOLD {
             match tokio::time::timeout(Duration::from_secs(3), slow.get_mut().read(&mut buf)).await {
                 Ok(Ok(0)) | Ok(Err(_)) => return (got, false, slow),
@@ -985,7 +990,7 @@ async fn slot_follows_memory(addr: SocketAddr, target: &str, slot: &Arc<Semaphor
 }
 
 /// 管理口 `/hub/stats` 的响应体按进度有写超时。请求者读完响应头就不读了：连着
-/// `ws::WRITE_TIMEOUT` 没有进展，Hub 断开（RST），名额回来，大约 10–12 秒。
+/// `ws::WRITE_TIMEOUT` 没有进展，Hub 断开（RST），名额回来，大约 10–12 秒，从最后一次进展算起（`testutil::SinceProgress`）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stalled_report_reader_loses_slot() {
     use tokio::io::AsyncReadExt;
@@ -998,7 +1003,7 @@ async fn stalled_report_reader_loses_slot() {
     let mut b = [0u8; 512];
     let n = c.read(&mut b).await.unwrap();
     assert!(b[..n].starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&b[..n]));
-    let t = std::time::Instant::now();
+    let mut t = crate::testutil::SinceProgress::new(&c);
     while h.app.hub_stats_slot.available_permits() < REPORTS_AT_ONCE {
         assert!(t.elapsed() < ws::WRITE_TIMEOUT + Duration::from_secs(4), "/hub/stats：不读的请求者 {:?} 还占着名额", t.elapsed());
         tokio::time::sleep(Duration::from_millis(20)).await;

@@ -1,7 +1,7 @@
 //! 单测用的小工具（`lib.rs` 里 `#[cfg(test)]`）：
 //! - `TempDir`：临时目录，丢掉时删掉，测试 panic 了也删（远端做变异检查时，测试被杀以后 /tmp 里留下了
 //!   几十 GB 的 `pa-stats-big-*`）；
-//! - `squeeze_peers`、`slow_read`：让「对方不读」「读得慢」在 macOS 上也真的堵住写的一方；
+//! - `squeeze_peers`、`slow_read`：让「对方不读」「读得慢」在 macOS 上也真的堵住写的一方；`SinceProgress`：量写的一方多久没有进展；
 //! - `tls_acceptor`、`tls_connect`：直连口（TLS）的单测用的自签证书和不校验证书的客户端。
 
 use std::path::{Path, PathBuf};
@@ -48,7 +48,7 @@ impl Drop for TempDir {
 ///   所以监听口是 8 KiB 时一共约 28 KB，`sock::SOCK_BUF` 时约 53 KB，比一条 65535 字节的 Relay 消息小；
 /// - 对方慢慢读：累计读走约 9 KB 内核才通告一次新窗口，之后每 8 KB 一次，Hub 要到这时才看得到进展；
 /// - 对方读过几个字节（例如应答头）再停下：窗口里可能剩一点零头，内核过约 5 秒（偶尔 10 秒）把它填上，最多几百字节。这也算一次
-///   进展，写超时从那时重新计时。要量「多久没有进展就断」的测试，从 `sock::queues` 最后一次变动算起，别从停下不读算起。
+///   进展，写超时从那时重新计时。要量「多久没有进展就断」的测试，用 `SinceProgress`，别从停下不读算起。
 ///
 /// 这些数由 `squeezed_peer_blocks_writer` 看着。内核里到底压着多少，用 `sock::queues` 现量。
 #[cfg_attr(target_os = "macos", allow(unsafe_code))]
@@ -81,6 +81,44 @@ pub(crate) fn squeeze_peers(addr: std::net::SocketAddr) {
 /// 一次进展，两次进展之间不能超过写超时。
 pub(crate) const fn slow_read(macos: usize) -> usize {
     if cfg!(target_os = "macos") { macos } else { 64 << 10 }
+}
+
+/// 不读的客户端 `c` 停下以后，Hub 的写有多久没有进展了。Linux 上就是从 `new` 算起的时间。macOS 上每次 `elapsed` 都看一眼
+/// `c` 的接收队列：长了就是内核又替它收下几个字节（`squeeze_peers` 说的零头），从这时重新算。只看对方收下了多少，不看 Hub
+/// 的写超时怎么算：产品要是把别的也当成进展、断晚了，照样量得出来。`c` 要在本进程里，`new` 以后一个字节都不能再读。
+pub(crate) struct SinceProgress {
+    last: std::time::Instant,
+    #[cfg(target_os = "macos")]
+    peer: (std::time::Instant, u16, u16, usize),
+}
+
+impl SinceProgress {
+    pub(crate) fn new(c: &tokio::net::TcpStream) -> SinceProgress {
+        let last = std::time::Instant::now();
+        #[cfg(not(target_os = "macos"))]
+        let _ = c;
+        SinceProgress {
+            last,
+            #[cfg(target_os = "macos")]
+            peer: (last, c.local_addr().unwrap().port(), c.peer_addr().unwrap().port(), 0),
+        }
+    }
+
+    pub(crate) fn elapsed(&mut self) -> std::time::Duration {
+        #[cfg(target_os = "macos")]
+        {
+            let (start, me, hub, held) = &mut self.peer;
+            // 断了以后就找不到这条连接了：停在最后一次进展
+            if let Some((_, rx)) = crate::sock::queues(*me, *hub)
+                && rx > *held
+            {
+                (*held, self.last) = (rx, std::time::Instant::now());
+                // 零头最多补一两次。一直在收就是没堵住（或者有人在读），别让调用的测试一直等下去
+                assert!(start.elapsed() < std::time::Duration::from_secs(20), "停下 {:?} 了还在收，接收队列 {rx}", start.elapsed());
+            }
+        }
+        self.last.elapsed()
+    }
 }
 
 /// 直连口的 TLS：`localhost` 的自签证书（rcgen），配置和线上的 `direct.rs` 一样（ring、默认的协议版本、ALPN http/1.1）。
