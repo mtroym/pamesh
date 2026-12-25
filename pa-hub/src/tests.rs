@@ -1430,8 +1430,11 @@ async fn connections_are_tracked_until_handed_off() {
     use tokio::io::AsyncReadExt;
     let dir = crate::testutil::TempDir::new("pa-hub-main-test");
     let (app, _router) = build(&test_args(&dir)).unwrap();
-    let router = crate::ingress::router_with_extra(app.clone(), test_big_routes());
-    let ln = listen("127.0.0.1:0").await.unwrap();
+    let extra = test_big_routes();
+    #[cfg(target_os = "macos")]
+    let extra = extra.route("/_test/page22", axum::routing::get(|| async { vec![b'P'; 22 << 10] }));
+    let router = crate::ingress::router_with_extra(app.clone(), extra);
+    let ln = if cfg!(target_os = "macos") { small_listener() } else { listen("127.0.0.1:0").await.unwrap() };
     let addr = ln.local_addr().unwrap();
     let tasks = Tasks::default();
     let pools = linger_pools(&linger::Pool::authed(), &LOCAL, &tasks.lingers);
@@ -1459,11 +1462,16 @@ async fn connections_are_tracked_until_handed_off() {
     settle((3, 0), "再加一条 /hub").await;
     drop(idle);
     settle((2, 0), "没发请求的那条关了").await;
-    // 12 KiB 测试页、Connection: close，接收缓冲很小、不读：Hub 关的时候发送队列不空，交给 linger 任务
+    // 12 KiB 测试页、Connection: close，接收缓冲很小、不读：Hub 关的时候发送队列不空，交给 linger 任务。
+    // macOS 上对方不读，它的内核也会先收下 18 KiB（`small_listener` 里的 `squeeze_peers`），12 KiB 一下就全确认了：Hub 关得
+    // 稍晚一点，发送队列已经空了，照常直接关，不进 linger。所以换成 22 KiB：比 18 KiB 多，发送队列不管等多久都不空；比 18 KiB
+    // 加上 Hub 的 8 KiB 发送缓冲少，响应写得完，走得到关。监听口用 8 KiB 的：设了 `TCP_NOOPT`、发送缓冲又是 32 KiB 时，
+    // 发送队列不空就关写，内核会提前发 FIN，对方少读几 KB，Hub 那头一直等不到确认
+    let page = if cfg!(target_os = "macos") { "/_test/page22" } else { "/_test/page" };
     let sock = tokio::net::TcpSocket::new_v4().unwrap();
     sock.set_recv_buffer_size(2048).unwrap();
     let mut slow = sock.connect(addr).await.unwrap();
-    slow.write_all(format!("GET /_test/page?k={TOKEN} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    slow.write_all(format!("GET {page}?k={TOKEN} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
     settle((2, 1), "交给 linger 的那条").await;
     let mut sink = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), slow.read_to_end(&mut sink)).await;
