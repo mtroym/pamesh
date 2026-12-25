@@ -171,8 +171,10 @@ pub fn spawn_isolated_hub(cfg: &EmbeddedHubConfig, identity_dirs: &[&Path]) -> R
     let mut cmd = Command::new(&cfg.exe_path);
     cmd.args(args);
     cmd.env_clear();
-    if let Some(path) = std::env::var_os("PATH") {
-        cmd.env("PATH", path);
+    for key in ["PATH", "TOKIO_WORKER_THREADS"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
     }
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::null());

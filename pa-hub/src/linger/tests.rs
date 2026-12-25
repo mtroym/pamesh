@@ -52,6 +52,22 @@ async fn after_drop(armed: bool, pools: &Pools) -> (bool, Vec<u8>, Duration) {
     (wrote, got, t.elapsed())
 }
 
+/// hyper 发完 `Connection: close` 的响应自己先关一次写，再把连接丢给 linger：对方仍要收全、读到 EOF，不是 RST。
+#[tokio::test]
+async fn dropped_after_shutdown_still_ends_with_eof() {
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let p = pools(64, AUTHED_LIM);
+    for i in 0..50 {
+        let (mut l, _, mut c) = pair_on(&ln, None, &p).await;
+        l.write_all(b"bye").await.unwrap();
+        l.shutdown().await.unwrap();
+        drop(l);
+        let mut got = Vec::new();
+        let r = tokio::time::timeout(Duration::from_secs(3), c.read_to_end(&mut got)).await.unwrap();
+        assert!(r.is_ok() && got == b"bye", "第 {i} 次：{r:?}，收到 {got:?}");
+    }
+}
+
 #[tokio::test]
 async fn linger_semantics() {
     let p = pools(4, AUTHED_LIM);
@@ -219,14 +235,17 @@ async fn slow_reader_drains_whole_queue() {
 }
 
 /// shutdown 永远做不完的 IO（模拟直连口 TLS 的 shutdown 卡在写 rustls 攒着的记录上：对方不读），其余照转。
+#[cfg(target_os = "linux")]
 struct StuckShutdown<I>(I);
 
+#[cfg(target_os = "linux")]
 impl<I: AsyncRead + Unpin> AsyncRead for StuckShutdown<I> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.0).poll_read(cx, buf)
     }
 }
 
+#[cfg(target_os = "linux")]
 impl<I: AsyncWrite + Unpin> AsyncWrite for StuckShutdown<I> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.0).poll_write(cx, buf)

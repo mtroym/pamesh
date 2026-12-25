@@ -128,6 +128,15 @@ pub fn tls_with_roots(roots: rustls::RootCertStore) -> rustls::ClientConfig {
     cfg
 }
 
+/// 每条 WebSocket 的读缓冲，也是每次从 socket 最多读多少。tungstenite 默认 128 KiB，连上就分配、每次读之前整段填零，
+/// 一条空闲的信箱或 Relay 连接就常驻这么多。大消息照样收：读到帧头时按声明的长度一次预留，再按这个大小分几次读。
+/// 实测 8 KiB 的 Relay 吞吐和延迟不比 128 KiB 差；再小下去每条连接也只多省 4 KiB。
+const READ_BUF: usize = 8 << 10;
+
+/// 写缓冲上限。tungstenite 默认不设：对面一直发 ping、一个字节都不读时，每个 ping 自动回的 pong 都排进来，几秒就能涨到
+/// 几百 MB。要大于它默认攒 128 KiB 才写的阈值，也装得下我们最大的一帧（64 KiB 消息体编成 base64）；排满了再写就报错断开。
+const OUT_MAX: usize = 256 << 10;
+
 /// 拨号参数。
 #[derive(Clone)]
 pub(crate) struct DialOpts {
@@ -169,7 +178,11 @@ async fn dial_inner(t: &Target, connect_ip: Option<IpAddr>, token: &Token, o: &D
         uri.push_str("k=");
         uri.push_str(&query_escape(token.expose()));
     }
-    let cfg = WebSocketConfig::default().max_message_size(Some(o.max_message)).max_frame_size(Some(o.max_message));
+    let cfg = WebSocketConfig::default()
+        .read_buffer_size(READ_BUF)
+        .max_write_buffer_size(OUT_MAX)
+        .max_message_size(Some(o.max_message))
+        .max_frame_size(Some(o.max_message));
     match tokio_tungstenite::client_async_with_config(uri, io, Some(cfg)).await {
         Ok((ws, _)) => Ok(ws),
         Err(tungstenite::Error::Http(r)) => {
@@ -223,5 +236,27 @@ mod tests {
         assert_eq!(s.peer_addr().unwrap(), live.local_addr().unwrap());
         assert!(connect_any(vec![dead_addr]).await.is_err());
         assert!(connect_any(vec![]).await.is_err());
+    }
+
+    /// 拨出来的连接（信箱、探测、Relay、名册都走 `dial`）读缓冲是小的、写缓冲有上限；比读缓冲大得多的消息照样完整收到。
+    #[tokio::test]
+    async fn dialed_connection_has_small_and_bounded_buffers() {
+        use futures_util::SinkExt;
+        use tungstenite::Message;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let t = crate::path::Path::new("t", format!("ws://{}/hub", l.local_addr().unwrap())).unwrap().target().unwrap();
+        let big: Vec<u8> = (0..60_000u32).map(|i| i as u8).collect();
+        let msg = Message::Binary(big.clone().into());
+        let srv = tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(l.accept().await.unwrap().0).await.unwrap();
+            ws.send(msg).await.unwrap();
+            ws
+        });
+        let o = DialOpts { timeout: Duration::from_secs(10), max_message: 65_535, tls: default_tls() };
+        let mut ws = dial(&t, None, &Token::default(), &o).await.unwrap();
+        assert!(ws.get_config().read_buffer_size <= 16 << 10, "{:?}", ws.get_config());
+        assert!(ws.get_config().max_write_buffer_size <= 256 << 10, "{:?}", ws.get_config());
+        assert_eq!(ws.next().await.unwrap().unwrap().into_data(), big);
+        srv.await.unwrap();
     }
 }

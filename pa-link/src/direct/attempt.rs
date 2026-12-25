@@ -35,7 +35,8 @@ use crate::wire::json::CandKind;
 /// 尝试表（每个 `LinkHost` 一个）。
 pub struct AttemptTable {
     cfg: AttemptCfg,
-    by_a: HashMap<[u8; 8], Attempt>,
+    /// 装箱：一个尝试近 4 KB，直接放在表里的话，一阵并发的尝试过去以后空表还占着上百 KiB。
+    by_a: HashMap<[u8; 8], Box<Attempt>>,
     by_pair: HashMap<(String, Fpr), [u8; 8]>,
     n_init: usize,
     n_resp: usize,
@@ -69,7 +70,7 @@ impl AttemptTable {
     }
 
     pub fn get(&self, a: &AttemptId) -> Option<&Attempt> {
-        self.by_a.get(&a.0)
+        self.by_a.get(&a.0).map(|at| &**at)
     }
 
     /// 核对 `(scope, a, role)` 是否仍是当前活跃中的尝试（等候选收集完回锁复核，防发陈旧 `cand`）。
@@ -212,7 +213,7 @@ impl AttemptTable {
             Role::Initiator => self.n_init += 1,
             Role::Responder => self.n_resp += 1,
         }
-        let at = Attempt {
+        let at = Box::new(Attempt {
             scope,
             role,
             pk,
@@ -228,7 +229,7 @@ impl AttemptTable {
             unknown_rate: Bucket { tokens: PUNCH_RATE_BURST, at: now },
             admitted_resp: HashSet::new(),
             resp_rate: Bucket { tokens: MATCHED_RESP_BURST, at: now },
-        };
+        });
         self.by_a.insert(a, at);
     }
 

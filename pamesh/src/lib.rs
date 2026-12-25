@@ -76,15 +76,21 @@ fn dispatch(cli: Cli) -> Result<ExitCode, PameshError> {
     }
 }
 
+/// 守护进程最多开几条 tokio 工作线程（核少的机器按核数）。tokio 默认每核一条，每条的栈一直占着内存；
+/// 实测（回环、明文、12 路并发）4 条的转发吞吐和 10 条一样，2 条会慢。
+/// 要更多就设 `TOKIO_WORKER_THREADS`。
+const MAX_WORKERS: usize = 4;
+
 fn run_daemon_cmd(common: cli_mgmt::CommonOpts) -> Result<ExitCode, PameshError> {
     log::install_from_env(common.verbose, true);
     let cfg = common
         .load_optional_config()?
         .ok_or_else(|| PameshError::Config("未找到配置文件；请先执行 `pamesh config init` 或通过 `--config` 指定路径".into()))?;
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| PameshError::Daemon(format!("创建异步运行时失败：{e}")))?;
+    let mut rt = tokio::runtime::Builder::new_multi_thread();
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+        rt.worker_threads(std::thread::available_parallelism().map_or(MAX_WORKERS, |n| n.get().min(MAX_WORKERS)));
+    }
+    let rt = rt.enable_all().build().map_err(|e| PameshError::Daemon(format!("创建异步运行时失败：{e}")))?;
     rt.block_on(async move {
         let stop = CancellationToken::new();
         let stop_sig = stop.clone();

@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use clap::Parser;
+#[cfg(any(target_os = "linux", feature = "direct-tls"))]
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -12,18 +13,24 @@ use super::*;
 #[cfg(feature = "turn")]
 use crate::app::start_event_fields;
 use crate::app::{App, Tasks, Tuning, build, build_tuned, finish};
-use crate::budget::{
-    ADMIN, CONN_EXIT, LOCAL, ListenCfg, MAX_CONNS, PUBLIC, REPORTS_AT_ONCE, SHUTDOWN_CLOSE, SHUTDOWN_LINGER, TIMEOUT_STOP,
-};
+#[cfg(any(target_os = "linux", feature = "direct-tls"))]
+use crate::budget::PUBLIC;
+use crate::budget::{ADMIN, CONN_EXIT, LOCAL, ListenCfg, MAX_CONNS, REPORTS_AT_ONCE, TIMEOUT_STOP};
 use crate::cli::{Cli, Cmd, ServeArgs};
 use crate::ingress::{Sources, admin_router, relay_src, source_key};
 #[cfg(any(feature = "stun", feature = "turn"))]
 use crate::server::serve;
 #[cfg(feature = "turn")]
 use crate::server::serve_on_ready;
-use crate::server::{OptTls, linger_pools, run_http, run_to_exit, serve_on};
-use crate::sock::{SOCK_BUF, USER_TIMEOUT, listen, tune};
+use crate::server::{OptTls, linger_pools, run_http, serve_on};
+use crate::sock::{SOCK_BUF, listen};
 use crate::store::PAGE_ROWS;
+#[cfg(target_os = "linux")]
+use crate::{
+    budget::{SHUTDOWN_CLOSE, SHUTDOWN_LINGER},
+    server::run_to_exit,
+    sock::{USER_TIMEOUT, tune},
+};
 
 /// 内存预算是按这些上限量、按这些上限算的：上限本身在编译期查（`ListenCfg` 下面那组 `const _`）；这里只查命令行的默认值确实接到了 `MAX_CONNS` 上（clap 的属性在运行时才解析）。
 #[test]
@@ -1079,6 +1086,7 @@ async fn stalled_report_reader_loses_slot_tls() {
 
 /// 流水线发 `n` 个 `GET /nope`（最后一个 `Connection: close`），每个请求带 `Cf-Connecting-Ip: ip(i)`（None = 不带）；
 /// 接收缓冲很小、一个字节都不读。返回连接（留给调用方丢）。
+#[cfg(target_os = "linux")]
 async fn plain_flood(addr: SocketAddr, conns: usize, ip: impl Fn(usize) -> Option<String>) -> Vec<tokio::net::TcpStream> {
     let mut out = Vec::new();
     for i in 0..conns {

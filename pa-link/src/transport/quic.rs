@@ -133,6 +133,8 @@ fn server_config(lim: &Limits) -> io::Result<ServerConfig> {
     tls.alpn_protocols = vec![ALPN.to_vec()];
     tls.max_early_data_size = 0;
     tls.send_tls13_tickets = 0;
+    // 不发票据就没有会话可恢复，rustls 默认预先分配的会话缓存（每个 endpoint 三十多 KiB）用不上
+    tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
     let q = QuicServerConfig::try_from(tls).map_err(err)?;
     let mut sc = ServerConfig::with_crypto(Arc::new(q));
     sc.transport_config(transport_config(true));
