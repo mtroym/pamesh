@@ -203,45 +203,14 @@ async fn close_frame_waits_behind_backlog_while_peer_reads() {
     assert!(sent > Duration::from_secs(5), "{sent:?} 就写出了关闭帧：读得不够慢，测不出「总共 5 秒」");
 }
 
-/// `Wire` 控制帧优写：推送任务连续抢锁写大帧（`write_owned`）时，高优控制帧（`write`）先于后续大帧写出，不被饿死。
-#[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn control_frame_priority_overtakes_bulk_writes() {
-    let (wire, _rx, _ctl, mut c) = ws_pair(64 << 10).await;
-    let w_bulk = wire.clone();
-    let bulk = tokio::spawn(async move {
-        let payload = serde_json::json!({"t": "msg", "pad": "x".repeat(4096)});
-        for _ in 0..40 {
-            if w_bulk.write_owned(&payload, 4200).await.is_err() {
-                break;
-            }
-        }
-    });
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    wire.write(&serde_json::json!({"t": "pong", "seq": 99})).await.unwrap();
-    let mut pong_pos = None;
-    for idx in 0..41 {
-        let Some(Ok(TMsg::Text(t))) = tokio::time::timeout(Duration::from_secs(5), c.next()).await.unwrap() else {
-            break;
-        };
-        if t.contains(r#""t":"pong""#) {
-            pong_pos = Some(idx);
-            break;
-        }
-    }
-    bulk.await.unwrap();
-    let pos = pong_pos.expect("没收到控制帧 pong");
-    assert!(pos < 40, "控制帧排在全部 40 条大推送之后（位置 {pos}），未生效优写");
-}
-
-/// 同上，顺序是摆好的，不靠时间。上面那份睡 5 毫秒再发控制帧，那时大帧要是已经写完，就没有东西可以插队；而且写锁本来就
-/// 先来先得，只看一个控制帧排第几，去掉推送的让步（`wait_for_ctl`）也照过。
+/// `Wire` 控制帧优写：推送任务连续写大帧（`write_owned`）时，控制帧（`write`）先于还没轮到的大帧写出，不被饿死。
 ///
-/// 这里推送的总量远超两头内核装得下的，客户端先不读，等推送卡在某一条上（它拿着写锁），再依次排上控制帧、另一条大帧、控制帧，
-/// 然后才读：两个控制帧都要紧跟在卡住的那条后面。后到的控制帧越过先到的大帧，靠的只能是让步。
+/// 推送的总量远超两头内核装得下的，客户端先不读，等推送卡在某一条上（它拿着写锁），再依次排上控制帧、另一条大帧、控制帧，
+/// 然后才读：两个控制帧都要紧跟在卡住的那条后面。
 ///
-/// 没有用到 macOS 专有的东西；限定在 Linux 以外，只是因为还没有在 Linux 上验证过。
-#[cfg(not(target_os = "linux"))]
+/// - 先卡住再排：不能靠睡一会儿再发控制帧，那时大帧可能已经写完，没有东西可以插队；
+/// - 排两个控制帧、中间夹一条大帧：写锁先来先得，只看一个控制帧排第几，去掉推送的让步（`wait_for_ctl`）也照过。后到的控制帧
+///   越过先到的大帧，靠的只能是让步。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn control_frame_priority_overtakes_bulk_writes() {
     /// 一共推多少条，每条 4 KiB 多：约 1.6 MB，内核装不下。
