@@ -50,7 +50,11 @@ impl Drop for TempDir {
 /// - 对方读过几个字节（例如应答头）再停下：窗口里可能剩一点零头，内核过约 5 秒（偶尔 10 秒）把它填上，最多几百字节。这也算一次
 ///   进展，写超时从那时重新计时。要量「多久没有进展就断」的测试，用 `SinceProgress`，别从停下不读算起。
 ///
-/// 这些数由 `squeezed_peer_blocks_writer` 看着。内核里到底压着多少，用 `sock::queues` 现量。
+/// 关连接以后还要对方读全的测试，监听口的发送缓冲用 8 KiB，别用 `sock::SOCK_BUF`（`listen`）：`TCP_NOOPT` 加 32 KiB 的发送缓冲，
+/// 队列不空时关写，macOS 会提前发 FIN，对方读到干净的 EOF 却少几 KB，剩下的一直不确认。实测 126 次里 87 次少；8 KiB 的 129 次、
+/// 不设 `TCP_NOOPT`（和产品的监听一样）的 480 次都读得全，所以是这个办法带来的，不是产品的错。看写超时、RST 的不受影响。
+///
+/// 上面收下多少、多久看得到进展，由 `squeezed_peer_blocks_writer` 看着。内核里到底压着多少，用 `sock::queues` 现量。
 #[cfg_attr(target_os = "macos", allow(unsafe_code))]
 pub(crate) fn squeeze_peers(addr: std::net::SocketAddr) {
     #[cfg(target_os = "macos")]
