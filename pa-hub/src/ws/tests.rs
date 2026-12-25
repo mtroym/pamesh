@@ -189,6 +189,7 @@ async fn close_frame_waits_behind_backlog_while_peer_reads() {
 }
 
 /// `Wire` 控制帧优写：推送任务连续抢锁写大帧（`write_owned`）时，高优控制帧（`write`）先于后续大帧写出，不被饿死。
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn control_frame_priority_overtakes_bulk_writes() {
     let (wire, _rx, _ctl, mut c) = ws_pair(64 << 10).await;
@@ -216,4 +217,78 @@ async fn control_frame_priority_overtakes_bulk_writes() {
     bulk.await.unwrap();
     let pos = pong_pos.expect("没收到控制帧 pong");
     assert!(pos < 40, "控制帧排在全部 40 条大推送之后（位置 {pos}），未生效优写");
+}
+
+/// 同上，顺序是摆好的，不靠时间。上面那份睡 5 毫秒再发控制帧，macOS 的内核一次收得下几百 KB，40 条大帧常常已经写完，没有东西
+/// 可以插队；而且写锁本来就先来先得，只看一个控制帧排第几，去掉推送的让步（`wait_for_ctl`）也照过。
+///
+/// 这里推送的总量远超两头内核装得下的，客户端先不读，等推送卡在某一条上（它拿着写锁），再依次排上控制帧、另一条大帧、控制帧，
+/// 然后才读：两个控制帧都要紧跟在卡住的那条后面。后到的控制帧越过先到的大帧，靠的只能是让步。
+///
+/// 没有用到 macOS 专有的东西；限定在 Linux 以外，只是因为还没有在 Linux 上验证过。
+#[cfg(not(target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_frame_priority_overtakes_bulk_writes() {
+    /// 一共推多少条，每条 4 KiB 多：约 1.6 MB，内核装不下。
+    const BULK: usize = 400;
+    let (wire, _rx, ctl, mut c) = ws_pair(64 << 10).await;
+    let msg = |tag: &str| serde_json::json!({"t": tag, "pad": "x".repeat(4096)});
+    let done = Arc::new(AtomicUsize::new(0));
+    let bulk = {
+        let (wire, done, payload) = (wire.clone(), done.clone(), msg("msg"));
+        tokio::spawn(async move {
+            for _ in 0..BULK {
+                wire.write_owned(&payload, 4200).await.unwrap();
+                done.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    };
+    // 推送真的卡住了：最近一次写被内核挡着，而且连着 300 毫秒一个字节都没有进展
+    let t0 = TInstant::now();
+    let (mut seen, mut since) = (ctl.progress(), TInstant::now());
+    while !ctl.blocked() || since.elapsed() < Duration::from_millis(300) {
+        assert!(t0.elapsed() < Duration::from_secs(10), "推送一直没卡住（写完了 {} 条）", done.load(Ordering::SeqCst));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let now = ctl.progress();
+        if now.since(&seen) {
+            since = TInstant::now();
+        }
+        seen = now;
+    }
+    let stuck = done.load(Ordering::SeqCst);
+    assert!(stuck < BULK, "{BULK} 条大帧全写完了，没有东西可以插队");
+    // 各轮询一次就按这个先后排上了：控制帧 1 登记并排队等写锁，大帧来了要让步，控制帧 2 再登记
+    let (pong1, pong2, late) = (serde_json::json!({"t": "pong", "seq": 1}), serde_json::json!({"t": "pong", "seq": 2}), msg("late"));
+    let (first, bulk2, second) = (wire.write(&pong1), wire.write_owned(&late, 4200), wire.write(&pong2));
+    tokio::pin!(first, bulk2, second);
+    let waiters = || wire.ctl_waiters.load(Ordering::SeqCst);
+    assert_eq!(waiters(), 0);
+    assert!(futures_util::poll!(first.as_mut()).is_pending(), "写锁应该在卡住的那条大帧手里");
+    assert_eq!(waiters(), 1, "控制帧 1 没登记上");
+    assert!(futures_util::poll!(bulk2.as_mut()).is_pending());
+    assert!(futures_util::poll!(second.as_mut()).is_pending());
+    assert_eq!(waiters(), 2, "控制帧 2 没登记上");
+    assert!(since.elapsed() < WRITE_TIMEOUT / 4, "卡住以后 {:?} 才开始读，离写超时太近", since.elapsed());
+    let read = async {
+        let mut order = Vec::new();
+        while order.len() < BULK + 3 {
+            match tokio::time::timeout(Duration::from_secs(5), c.next()).await.expect("5 秒读不到下一条") {
+                Some(Ok(TMsg::Text(t))) => {
+                    let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                    order.push((v["t"].as_str().unwrap().to_owned(), v["seq"].as_i64()));
+                }
+                other => panic!("读了 {} 条以后：{other:?}", order.len()),
+            }
+        }
+        order
+    };
+    let (r1, r2, r3, order) = tokio::join!(first, bulk2, second, read);
+    assert_eq!((r1, r2, r3), (Ok(()), Ok(()), Ok(())));
+    bulk.await.unwrap();
+    let at = |t: &str, seq: Option<i64>| order.iter().position(|x| x.0 == t && x.1 == seq).expect("少收了一条");
+    let (p1, p2, late) = (at("pong", Some(1)), at("pong", Some(2)), at("late", None));
+    assert!(p1 < BULK, "控制帧排在全部 {BULK} 条大推送之后（位置 {p1}），未生效优写");
+    assert!(p1 < late && p2 < late, "控制帧（位置 {p1}、{p2}）没有越过先排上的大帧（位置 {late}），未生效优写");
+    // 位置从 0 数：前面是写完的 `stuck` 条和卡住的那一条
+    assert_eq!((p1, p2), (stuck + 1, stuck + 2), "控制帧没有紧跟在卡住的那条大帧后面，未生效优写");
 }
