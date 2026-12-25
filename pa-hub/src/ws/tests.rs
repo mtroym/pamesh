@@ -55,26 +55,35 @@ use tokio_tungstenite::tungstenite::Message as TMsg;
 
 type Client = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
 
-/// 连上一条 WebSocket：服务端这头的 `Wire`、读端、`Ctl` 交给测试（升级后的回调什么都不做），客户端接收缓冲设成
-/// `rcvbuf`。监听的收发缓冲设小（8 KiB）：对方不读时，写到一半的帧很快就留在 tungstenite 的写缓冲里。
-///
-/// macOS 上 `rcvbuf` 要靠 `squeeze_peers` 才算数，不然对方不读也先收下三百多 KB，下面的大帧一下就写完了。发送缓冲别改大：
-/// 有的用例关连接以后还要对方读全（见 `squeeze_peers`）。
-async fn ws_pair(rcvbuf: u32) -> (Arc<Wire>, SplitStream<WebSocket>, Ctl, Client) {
+/// 一条 WebSocket 服务端这头的 `Wire`、读端、`Ctl`。
+type Served = (Arc<Wire>, SplitStream<WebSocket>, Ctl);
+
+/// 只有一个 `/t` 的服务：升级成 WebSocket（写缓冲上限 `out`）以后，把服务端这头从通道交出来。
+fn ws_app(out: usize) -> (axum::Router, tokio::sync::mpsc::UnboundedReceiver<Served>) {
     use axum::extract::Extension;
-    let (tx, mut got) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, got) = tokio::sync::mpsc::unbounded_channel();
     let app = axum::Router::new().route(
         "/t",
         axum::routing::get(move |Extension(ing): Extension<crate::Ingress>, ws: WebSocketUpgrade| {
             let tx = tx.clone();
             async move {
-                limits(ws, 1 << 20, 256 << 10).on_upgrade(move |socket| async move {
+                limits(ws, 1 << 20, out).on_upgrade(move |socket| async move {
                     let (sink, stream) = socket.split();
                     let _ = tx.send((Arc::new(Wire::new(sink, ing.ctl.clone())), stream, ing.ctl));
                 })
             }
         }),
     );
+    (app, got)
+}
+
+/// 连上一条 WebSocket：服务端这头的 `Wire`、读端、`Ctl` 交给测试（升级后的回调什么都不做），客户端接收缓冲设成
+/// `rcvbuf`。监听的收发缓冲设小（8 KiB）：对方不读时，写到一半的帧很快就留在 tungstenite 的写缓冲里。
+///
+/// macOS 上 `rcvbuf` 要靠 `squeeze_peers` 才算数，不然对方不读也先收下三百多 KB，下面的大帧一下就写完了。发送缓冲别改大：
+/// 有的用例关连接以后还要对方读全（见 `squeeze_peers`）。
+async fn ws_pair(rcvbuf: u32) -> (Arc<Wire>, SplitStream<WebSocket>, Ctl, Client) {
+    let (app, mut got) = ws_app(256 << 10);
     let sock = tokio::net::TcpSocket::new_v4().unwrap();
     sock.set_send_buffer_size(8 << 10).unwrap();
     sock.set_recv_buffer_size(8 << 10).unwrap();
@@ -275,4 +284,120 @@ async fn control_frame_priority_overtakes_bulk_writes() {
     assert!(p1 < late && p2 < late, "控制帧（位置 {p1}、{p2}）没有越过先排上的大帧（位置 {late}），未生效优写");
     // 位置从 0 数：前面是写完的 `stuck` 条和卡住的那一条
     assert_eq!((p1, p2), (stuck + 1, stuck + 2), "控制帧没有紧跟在卡住的那条大帧后面，未生效优写");
+}
+
+// —— 刚刷完，写缓冲又满了 ——
+
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
+
+/// 服务端那头的 socket，收不收由测试定。真的 TCP 做不到：什么时候正好收满，看内核。
+struct Gate {
+    io: tokio::io::DuplexStream,
+    ctl: Arc<GateCtl>,
+}
+
+#[derive(Default)]
+struct GateCtl {
+    /// 一个字节都不收，和内核发送缓冲满了一样
+    shut: AtomicBool,
+    writer: futures_util::task::AtomicWaker,
+    /// tungstenite 下一次刷到底（写缓冲已经空了）时跑一次，这时写的一方还拿着和读端共用的锁
+    on_flush: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl GateCtl {
+    fn open(&self) {
+        self.shut.store(false, Ordering::SeqCst);
+        self.writer.wake();
+    }
+}
+
+impl tokio::io::AsyncRead for Gate {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for Gate {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        self.ctl.writer.register(cx.waker());
+        if self.ctl.shut.load(Ordering::SeqCst) {
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let f = self.ctl.on_flush.lock().unwrap().take();
+        if let Some(f) = f {
+            f();
+        }
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+/// 替读端读的 waker。读端等着和写端共用的锁（`split` 的 `BiLock`）时留下它，写的一方一放锁就调 `wake`，就在写的一方自己的
+/// 线程里、它往下走之前。
+struct ReadOnUnlock {
+    rx: std::sync::Mutex<SplitStream<WebSocket>>,
+    pong_stuck: AtomicBool,
+}
+
+impl std::task::Wake for ReadOnUnlock {
+    fn wake(self: Arc<Self>) {
+        let cx = &mut Context::from_waker(Waker::noop());
+        let mut rx = self.rx.lock().unwrap();
+        // 先读到 ping；再读一次，tungstenite 才把回它的 pong 放进写缓冲，socket 不收，就留在那里
+        let ping = matches!(rx.poll_next_unpin(cx), Poll::Ready(Some(Ok(Message::Ping(_)))));
+        self.pong_stuck.store(ping && rx.poll_next_unpin(cx).is_pending(), Ordering::SeqCst);
+    }
+}
+
+/// `send` 刚刷完、还没放进消息，读端就排进一个 pong，写缓冲放不下这条了：等写得出去再放，对方照样收到。当成断开（`Closed`）的话，
+/// Relay 的一边只是读得慢，另一边就收到 4410。
+///
+/// 这一刻在两次拿锁之间，靠两个线程碰运气撞不准，所以摆出来：写端刷到底、锁还没放，socket 从这时起不收，读端来排队等锁；写端
+/// 一放锁，读端马上读到对方的 ping（`ReadOnUnlock`）。WebSocket、`split`、`Wire` 都是真的，只有底下的 socket 是 `Gate`。
+/// 依赖的库哪天换了放锁或者刷的做法，摆不成了，下面「没有排上」「没有正好卡住」两句会挂，不会白过。
+#[tokio::test]
+async fn send_retries_when_pong_fills_buffer_after_flush() {
+    /// 写缓冲上限。消息整帧 `OUT - 60` 字节，自己放得下，再加一个 pong（内容 100 字节，整帧 102）就放不下。
+    const OUT: usize = 1024;
+    let (app, mut got) = ws_app(OUT);
+    let (c, io) = tokio::io::duplex(64 << 10);
+    let gate = Arc::new(GateCtl::default());
+    let ing = crate::Ingress { direct: false, peer: "192.0.2.1:1".parse().unwrap(), ctl: Ctl::default() };
+    let pools = crate::linger_pools(&crate::linger::Pool::authed(), &crate::LOCAL, &tokio_util::task::TaskTracker::new());
+    let io = Gate { io, ctl: gate.clone() };
+    tokio::spawn(crate::server::serve_conn(io, ing, app, CancellationToken::new(), crate::LOCAL, pools));
+    let (mut c, _) = tokio_tungstenite::client_async("ws://example.com/t", c).await.unwrap();
+    let (wire, rx, _ctl) = tokio::time::timeout(Duration::from_secs(5), got.recv()).await.unwrap().unwrap();
+    let (ping, body) = (Bytes::from(vec![b'p'; 100]), Bytes::from(vec![7u8; OUT - 64]));
+    c.send(TMsg::Ping(ping.clone())).await.unwrap();
+
+    let reader = Arc::new(ReadOnUnlock { rx: std::sync::Mutex::new(rx), pong_stuck: AtomicBool::new(false) });
+    let (g, r) = (gate.clone(), reader.clone());
+    *gate.on_flush.lock().unwrap() = Some(Box::new(move || {
+        g.shut.store(true, Ordering::SeqCst);
+        let w = Waker::from(r.clone());
+        let queued = r.rx.lock().unwrap().poll_next_unpin(&mut Context::from_waker(&w)).is_pending();
+        assert!(queued, "读端没有排上：刷的时候锁应该在写端手里");
+    }));
+
+    let send = wire.send(Message::Binary(body.clone()), Duration::from_secs(5));
+    tokio::pin!(send);
+    let first = futures_util::poll!(send.as_mut());
+    assert!(reader.pong_stuck.load(Ordering::SeqCst), "pong 没有正好卡住在刷完以后，这次什么都没测到");
+    assert!(first.is_pending(), "写缓冲一时放不下，应该等着再放：{first:?}");
+    gate.open();
+    assert_eq!(send.await, Ok(()), "写得出去了，应该接着放进去");
+    for want in [TMsg::Pong(ping), TMsg::Binary(body)] {
+        let m = tokio::time::timeout(Duration::from_secs(5), c.next()).await.expect("5 秒读不到").unwrap().unwrap();
+        assert_eq!(m, want);
+    }
 }
