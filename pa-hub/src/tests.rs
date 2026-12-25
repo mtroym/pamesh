@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use clap::Parser;
+#[cfg(any(target_os = "linux", feature = "direct-tls"))]
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -12,7 +13,9 @@ use super::*;
 #[cfg(feature = "turn")]
 use crate::app::start_event_fields;
 use crate::app::{App, Tasks, Tuning, build, build_tuned, finish};
-use crate::budget::{ADMIN, CONN_EXIT, LOCAL, ListenCfg, MAX_CONNS, PUBLIC, REPORTS_AT_ONCE, TIMEOUT_STOP};
+#[cfg(any(target_os = "linux", feature = "direct-tls"))]
+use crate::budget::PUBLIC;
+use crate::budget::{ADMIN, CONN_EXIT, LOCAL, ListenCfg, MAX_CONNS, REPORTS_AT_ONCE, TIMEOUT_STOP};
 use crate::cli::{Cli, Cmd, ServeArgs};
 use crate::ingress::{Sources, admin_router, relay_src, source_key};
 #[cfg(any(feature = "stun", feature = "turn"))]
