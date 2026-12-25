@@ -332,13 +332,63 @@ impl TestHub {
     }
 }
 
-/// `TestHub::start` 的监听：收发缓冲都是 8 KiB。
+/// `TestHub::start` 的监听：收发缓冲都是 8 KiB，对方不读就堵得住（`squeeze_peers`）。
 fn small_listener() -> tokio::net::TcpListener {
     let sock = tokio::net::TcpSocket::new_v4().unwrap();
     sock.set_send_buffer_size(8 << 10).unwrap();
     sock.set_recv_buffer_size(8 << 10).unwrap();
     sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    sock.listen(1024).unwrap()
+    let ln = sock.listen(1024).unwrap();
+    crate::testutil::squeeze_peers(ln.local_addr().unwrap());
+    ln
+}
+
+/// `testutil::squeeze_peers` 在这台机器的 macOS 上还管用。别的测试都靠它让「对方不读」堵住写的一方，系统升级以后要是
+/// 变了，先在这里挂，不用从那些超时里倒推。两种监听（8 KiB、`SOCK_BUF`）、对方接收缓冲 4 KiB：
+/// - 对方不读：写到写不动，一共不超过 Hub 的发送缓冲加 24 KiB，Hub 的发送队列里压着没发出去的；再等 7 秒也不多收。等这么久
+///   是因为不管用的时候，内核在五六秒时会再多收几 KB，按进度算的写超时就从头计时，只等一秒看不出来；
+/// - 对方每次读 4 KiB：最多读三次，Hub 就看得到一次进展（发送队列变短，或者又写得进去）。
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn squeezed_peer_blocks_writer() {
+    use tokio::io::AsyncReadExt;
+    async fn check(ln: tokio::net::TcpListener, snd: usize) {
+        let c = tokio::net::TcpSocket::new_v4().unwrap();
+        c.set_recv_buffer_size(4096).unwrap();
+        let mut c = c.connect(ln.local_addr().unwrap()).await.unwrap();
+        let (s, _) = ln.accept().await.unwrap();
+        sock::inherit_send_buf(&ln, &s);
+        let (hub, me) = (ln.local_addr().unwrap().port(), c.local_addr().unwrap().port());
+        // 一直写，写到连着 `idle` 都写不进去，返回写进去多少
+        let fill = async |idle: Duration| {
+            let mut n = 0;
+            while let Ok(r) = tokio::time::timeout(idle, s.writable()).await {
+                r.unwrap();
+                n += s.try_write(&[7u8; 4096]).unwrap_or(0);
+            }
+            n
+        };
+        // （Hub 的发送队列，对方的接收队列）
+        let held = || (sock::queues(hub, me).unwrap().0, sock::queues(me, hub).unwrap().1);
+        let total = fill(Duration::from_millis(300)).await;
+        let (tx, rx) = held();
+        eprintln!("发送缓冲 {snd}：对方不读，内核一共收下 {total}（发送队列 {tx}、接收队列 {rx}）");
+        assert_eq!(tx + rx, total, "写进去的都应在两头的内核里：发送队列 {tx}、接收队列 {rx}");
+        assert!(tx > 0 && total <= snd + (24 << 10), "对方不读，内核收下了 {total} 字节（发送队列 {tx}）");
+        assert_eq!((fill(Duration::from_secs(7)).await, held()), (0, (tx, rx)), "堵住以后又收下了");
+        let mut dry = 0;
+        for _ in 0..12 {
+            let before = held().0;
+            c.read_exact(&mut vec![0u8; crate::testutil::slow_read(4 << 10)]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let shrunk = held().0 < before;
+            dry = if fill(Duration::from_millis(20)).await > 0 || shrunk { 0 } else { dry + 1 };
+            assert!(dry < 3, "对方连着读了 {dry} 次 4 KiB，Hub 还看不到进展");
+        }
+    }
+    let prod = listen("127.0.0.1:0").await.unwrap();
+    crate::testutil::squeeze_peers(prod.local_addr().unwrap());
+    tokio::join!(check(small_listener(), 8 << 10), check(prod, SOCK_BUF as usize));
 }
 
 /// 测试用的 `serve` 参数：令牌是 `TOKEN`，管理令牌是 `ADMIN_TOKEN`，事件日志和库都在 `dir` 里。

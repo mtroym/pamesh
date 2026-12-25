@@ -1,6 +1,7 @@
 //! 单测用的小工具（`lib.rs` 里 `#[cfg(test)]`）：
 //! - `TempDir`：临时目录，丢掉时删掉，测试 panic 了也删（远端做变异检查时，测试被杀以后 /tmp 里留下了
 //!   几十 GB 的 `pa-stats-big-*`）；
+//! - `squeeze_peers`、`slow_read`：让「对方不读」「读得慢」在 macOS 上也真的堵住写的一方；
 //! - `tls_acceptor`、`tls_connect`：直连口（TLS）的单测用的自签证书和不校验证书的客户端。
 
 use std::path::{Path, PathBuf};
@@ -34,6 +35,52 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// 让之后连到 `addr` 的客户端「不读」时真的堵得住 Hub。`addr` 是本进程里一个已经在监听的 TCP 口（按地址找，所以 `embed`
+/// 自己开的监听也能用）；在客户端 connect **之前**调，客户端照旧在 connect 之前把 `SO_RCVBUF` 设小（2–8 KiB）。
+/// Linux 上什么都不做：那边小的 `SO_RCVBUF` 直接算数。只给测试用：产品的监听口不能这么设，会丢掉窗口缩放和大 MSS。
+///
+/// macOS 本机回环上只设小 `SO_RCVBUF` 没有用：连上以后内核按 MSS 把它改回约 320 KB，对方一个字节都不读，也要先收下
+/// 三百多 KB 才堵得住；过几秒还会再多收几 KB，按进度算的写超时又从头计时。在监听口上设 `TCP_NOOPT`，SYN-ACK 就不带选项，
+/// 客户端没有窗口缩放、MSS 按 512 算，设小的 `SO_RCVBUF` 才留得住。实测（`SO_RCVBUF` 设 2–8 KiB）：
+/// - 对方不读：它的内核一共收下 18–24 KB，加上 Hub 的发送缓冲（等于监听口的，`sock::inherit_send_buf`）就到头了，之后不再多收。
+///   所以监听口是 8 KiB 时一共约 28 KB，`sock::SOCK_BUF` 时约 53 KB，比一条 65535 字节的 Relay 消息小；
+/// - 对方慢慢读：累计读走约 9 KB 内核才通告一次新窗口，之后每 8 KB 一次，Hub 要到这时才看得到进展；
+/// - 对方读过几个字节（例如应答头）再停下：窗口里可能剩一点零头，内核过约 5 秒（偶尔 10 秒）把它填上，最多几百字节。这也算一次
+///   进展，写超时从那时重新计时。要量「多久没有进展就断」的测试，从 `sock::queues` 最后一次变动算起，别从停下不读算起。
+///
+/// 这些数由 `squeezed_peer_blocks_writer` 看着。内核里到底压着多少，用 `sock::queues` 现量。
+#[cfg_attr(target_os = "macos", allow(unsafe_code))]
+pub(crate) fn squeeze_peers(addr: std::net::SocketAddr) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let mut done = 0;
+        crate::sock::find_sock(|s| {
+            // 监听的 socket：本地地址就是它、没有对端（macOS 上查不了 `SO_ACCEPTCONN`）。同一个地址上已经断掉的连接也没有对端，
+            // 对它设不成，或者设了也没有影响，所以不停在第一个
+            if s.local_addr().ok().and_then(|a| a.as_socket()) == Some(addr) && s.peer_addr().is_err() {
+                let on: libc::c_int = 1;
+                let len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY:fd 由借来的 `s` 持有；只读传进去的 int
+                let r =
+                    unsafe { libc::setsockopt(s.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_NOOPT, (&on as *const libc::c_int).cast(), len) };
+                done += usize::from(r == 0);
+            }
+            None::<()>
+        });
+        assert!(done > 0, "{addr} 上没有本进程的监听，或者设不上 TCP_NOOPT");
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = addr;
+}
+
+/// 「慢慢读、但一直有进展」的一方一次最多读多少字节。Linux 上一次读空（64 KiB）：接收窗口本来就只有几 KB。macOS 上
+/// 窗口再小也有约 18 KB，一次读空就不慢了，所以由测试给一个 `macos`。它要配合读的间隔：Hub 每 8 KB（头一次 9 KB）才看得到
+/// 一次进展，两次进展之间不能超过写超时。
+pub(crate) const fn slow_read(macos: usize) -> usize {
+    if cfg!(target_os = "macos") { macos } else { 64 << 10 }
 }
 
 /// 直连口的 TLS：`localhost` 的自签证书（rcgen），配置和线上的 `direct.rs` 一样（ring、默认的协议版本、ALPN http/1.1）。
