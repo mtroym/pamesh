@@ -873,6 +873,7 @@ async fn push_write_timeout_counts_progress() {
     let mut slow = h.dial_rcv("/hub", 4096).await;
     let mut deaf = h.dial_rcv("/hub", 4096).await;
     let t0 = std::time::Instant::now();
+    let mut quiet = crate::testutil::SinceProgress::new(deaf.get_ref());
     slow.send(TMsg::Text(hello("r6-slow").into())).await.unwrap();
     deaf.send(TMsg::Text(hello("r6-deaf").into())).await.unwrap();
     let reader = tokio::spawn(async move {
@@ -893,13 +894,14 @@ async fn push_write_timeout_counts_progress() {
         assert!(std::time::Instant::now() < deadline, "两条订阅没登记上");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // 聋的那条什么时候被断（连接数从 2 降到 1）、什么时候收到 RST
+    // 聋的那条什么时候被断（连接数从 2 降到 1）、那时离最后一次进展多久、什么时候收到 RST
     let mut cut = None;
     #[cfg(target_os = "linux")]
     let mut rst = None;
     while t0.elapsed() < HOLD {
+        let idle = quiet.elapsed();
         if cut.is_none() && h.app.hub.conns() < 2 {
-            cut = Some(t0.elapsed());
+            cut = Some((t0.elapsed(), idle));
         }
         #[cfg(target_os = "linux")]
         if rst.is_none()
@@ -915,9 +917,13 @@ async fn push_write_timeout_counts_progress() {
     assert!(alive && conns == 1, "慢但一直在读的订阅者不该被断（读到 {got} 字节，读的一边 alive={alive}，连接数 {conns}）");
     // 下限：一直读得到推送；上限：确实慢（`HOLD` 里读了不到一帧：原来按总时长算第一帧 10 秒都写不完，就断）
     assert!((8 << 10..80 << 10).contains(&got), "慢的 {HOLD:?} 读了 {got} 字节，应在 8 KiB 到 80 KiB 之间");
-    let cut = cut.expect("一个字节都不读的订阅者应在 10 秒左右被断开");
-    // 下限是语义要求（不早于 10 秒）；上限理论值约 12 秒，放宽到 15 秒给负载高的机器留余量
-    assert!(cut >= Duration::from_secs(10) && cut < Duration::from_secs(15), "聋的 {cut:?} 被断开，应在 10–12 秒");
+    let (cut, idle) = cut.expect("一个字节都不读的订阅者应在 10 秒左右被断开");
+    // 下限是语义要求（不早于 10 秒）；上限理论值约 12 秒，放宽到 15 秒给负载高的机器留余量。上限从最后一次进展算：macOS 的内核
+    // 过约 5 秒要是替它再收下一点零头，10 秒从那时重新计时，从头算就要 16 秒（`testutil::squeeze_peers`）
+    assert!(
+        cut >= Duration::from_secs(10) && idle < Duration::from_secs(15),
+        "聋的 {cut:?} 被断开，离最后一次进展 {idle:?}，应在 10–12 秒"
+    );
     #[cfg(target_os = "linux")]
     {
         let (at, e) = rst.expect("聋的应收到 RST");
@@ -1803,12 +1809,16 @@ async fn shutdown_flushes_pre_hello_close_reply() {
     let case_1b = async move {
         let dir = crate::testutil::TempDir::new("pa-hub-main-test");
         let a = test_args(&dir);
-        let tuning = Tuning { conn_exit: Duration::from_secs(12), shutdown_linger: Duration::from_secs(3), ..Tuning::DEFAULT };
+        // macOS 上内核过约 5 秒可能替不读的一方再收下一点零头，写超时从那时重新计时（`testutil::squeeze_peers`）。现在碰不到，但碰不
+        // 碰得到要看握手的应答有多长，测试管不住。碰上了 12 秒的期限会先到，停机照样 12.0 秒返回，漏了 abort 也看不出来，所以放长；
+        // 停机用了多久从最后一次进展算，上下限不变
+        let conn_exit = Duration::from_secs(if cfg!(target_os = "macos") { 25 } else { 12 });
+        let tuning = Tuning { conn_exit, shutdown_linger: Duration::from_secs(3), ..Tuning::DEFAULT };
         let (app, router) = build_tuned(&a, tuning).unwrap();
         let ln = small_listener();
         let addr = ln.local_addr().unwrap();
         let (quit_tx, quit_rx) = tokio::sync::oneshot::channel::<()>();
-        let run = tokio::spawn(async move {
+        let mut run = tokio::spawn(async move {
             let r = serve_on(&a, app, router, ln, async {
                 let _ = quit_rx.await;
             })
@@ -1820,11 +1830,16 @@ async fn shutdown_flushes_pre_hello_close_reply() {
         payload.extend_from_slice(&[0x88, 0x85, 0, 0, 0, 0, 0x03, 0xe8, b'b', b'y', b'e']);
         c.get_mut().write_all(&payload).await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let t0 = std::time::Instant::now();
+        let mut quiet = crate::testutil::SinceProgress::new(c.get_ref());
         quit_tx.send(()).unwrap();
         // 一直不读也不关：应等 WRITE_TIMEOUT（10s）后 ctl.abort() 直接发 RST、不进 3s 的 shutdown_linger
-        let (r, returned) = tokio::time::timeout(Duration::from_secs(16), run).await.expect("1b 停机没返回").unwrap();
-        let took = returned.duration_since(t0);
+        let (r, returned) = loop {
+            assert!(quiet.elapsed() < Duration::from_secs(16), "1b 停机没返回");
+            if let Ok(r) = tokio::time::timeout(Duration::from_millis(20), &mut run).await {
+                break r.unwrap();
+            }
+        };
+        let took = quiet.elapsed() - returned.elapsed();
         assert!(r.is_ok(), "{r:?}");
         assert!(
             (Duration::from_millis(9500)..Duration::from_millis(12200)).contains(&took),
