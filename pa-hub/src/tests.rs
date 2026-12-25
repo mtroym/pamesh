@@ -2010,6 +2010,10 @@ fn free_udp_tcp_addr() -> (std::net::UdpSocket, std::net::SocketAddr) {
 /// 机制和修法：同号的 TCP 端口被别人的出站连接占作本地端口时，TURN 开 TCP 监听用的 `listen_on` 绑不上，
 /// 而同号的 UDP 端口照样空着——只探 UDP 的老写法会挑中这种端口，TURN 的 TCP 监听按设计静默跳过，测试连过去就被拒。
 /// `free_udp_tcp_addr` 两边都探，不会挑中它。
+///
+/// 上面说的是 Linux。macOS 上带 `SO_REUSEADDR` 的监听（`listen_on`）和那条出站连接可以共用一个端口，TURN 的 TCP 监听照开。
+/// 那就要确认开出来的监听是真的能用：出站连接还活着的时候，别的客户端连得进来、收发都通，那条出站连接也不受影响。
+/// 不成立的话 TURN 就是开着一个连不进去的口，还不报错。
 #[cfg(feature = "turn")]
 #[tokio::test]
 async fn turn_listen_port_pick_checks_tcp_too() {
@@ -2032,9 +2036,41 @@ async fn turn_listen_port_pick_checks_tcp_too() {
     // UDP 那一侧刚刚就绑上了（`probe` 一直攥着），所以只探 UDP 的老写法会把这个端口挑出来
     assert_eq!(probe.local_addr().unwrap(), a);
     // 可 TURN 开 TCP 监听用的 `listen_on` 绑不上（按设计只记一行 `turn_err` 并继续）
-    let e = crate::listen_on(a).unwrap_err();
-    assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}");
-    assert!(!tcp_same_port_free(a));
+    #[cfg(target_os = "linux")]
+    {
+        let e = crate::listen_on(a).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}");
+        assert!(!tcp_same_port_free(a));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::{Read, Write};
+        use tokio::io::AsyncReadExt;
+        let turn = crate::listen_on(a).expect("同号 TCP 被出站连接占着，TURN 的 TCP 监听应照样开得起来");
+        for _ in 0..8 {
+            let mut c = tokio::net::TcpStream::connect(a).await.expect("出站连接占着同一个端口时，客户端应连得进 TURN 的监听");
+            let (mut s, from) = tokio::time::timeout(Duration::from_secs(5), turn.accept()).await.expect("连上了却没交给监听").unwrap();
+            assert_eq!(from, c.local_addr().unwrap());
+            let mut b = [0u8; 4];
+            c.write_all(b"ping").await.unwrap();
+            s.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"ping");
+            s.write_all(b"pong").await.unwrap();
+            c.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"pong");
+        }
+        // 那条出站连接还通，收到的只有自己那条的数据
+        let (mut out, mut far) = (&_out, &_accepted.0);
+        out.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        far.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut b = [0u8; 4];
+        out.write_all(b"out!").unwrap();
+        far.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"out!");
+        far.write_all(b"far!").unwrap();
+        out.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"far!");
+    }
     // 新写法：取到的端口 UDP 一直攥在手里、同号 TCP 也绑得上
     let (held, good) = free_udp_tcp_addr();
     assert_ne!(good.port(), a.port());
