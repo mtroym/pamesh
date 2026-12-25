@@ -214,20 +214,36 @@ fn wait_exit(child: &mut Child, timeout: Duration) -> ExitStatus {
 }
 
 fn wait_exit_draining_pty(child: &mut Child, pty: &mut Pty, tty_out: &mut Vec<u8>, timeout: Duration) -> ExitStatus {
-    let deadline = Instant::now() + timeout;
-    loop {
-        pty.drain(tty_out);
+    wait_exit_draining_ptys(child, &mut [(pty, tty_out)], timeout)
+}
+
+/// 等子进程退出，同时一直读走这几个终端的输出。macOS 上会话首进程退出时，内核要等控制终端里的输出被读完才放它走：
+/// 不读的话它一直停在退出的半路上，KILL 也杀不掉。所以超时以后也是边读边等它走，不能直接 `wait`。
+fn wait_exit_draining_ptys(child: &mut Child, ptys: &mut [(&mut Pty, &mut Vec<u8>)], timeout: Duration) -> ExitStatus {
+    let mut poll = |child: &mut Child, until: Instant| loop {
+        ptys.iter_mut().for_each(|(pty, out)| pty.drain(out));
         if let Some(status) = child.try_wait().unwrap() {
-            pty.drain(tty_out);
-            return status;
+            ptys.iter_mut().for_each(|(pty, out)| pty.drain(out));
+            return Some(status);
         }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("子进程退出等待超时");
+        if Instant::now() >= until {
+            return None;
         }
         thread::sleep(Duration::from_millis(10));
+    };
+    if let Some(status) = poll(child, Instant::now() + timeout) {
+        return status;
     }
+    let _ = child.kill();
+    let reaped = poll(child, Instant::now() + Duration::from_secs(5)).is_some();
+    panic!("子进程退出等待超时（KILL 以后{}）", if reaped { "已退出" } else { "5 秒内还没退出" });
+}
+
+/// 会话首进程退出以后，从哪个 fd 读终端设置。macOS 这时已经把控制终端从 slave 那头收回，`tcgetattr` 报 ENOTTY；
+/// master 读到的是同一份设置，子进程没恢复回显的话照样看得出来。不能重新打开 slave 来读：那会把设置重置成默认值，
+/// 没恢复也显得恢复了。
+fn fd_after_exit(pty: &Pty) -> RawFd {
+    if cfg!(target_os = "linux") { pty.slave_fd() } else { pty.master.as_raw_fd() }
 }
 
 fn token_with_prefix(text: &str, prefix: &str) -> String {
@@ -550,10 +566,13 @@ fn check_ctrl_c(separate: bool, echo: bool) {
     input.write_input(SYNTHETIC_CODE.as_bytes());
     let ctty = if separate { &mut other } else { &mut input };
     ctty.write_input(&[0x03]);
-    let status = wait_exit(&mut child, Duration::from_secs(5));
+    // 等它退出时读走的输出也要查有没有秘密，不能丢掉
+    let (mut input_out, mut other_out) = (Vec::new(), Vec::new());
+    let mut ptys = [(&mut input, &mut input_out), (&mut other, &mut other_out)];
+    let status = wait_exit_draining_ptys(&mut child, &mut ptys, Duration::from_secs(5));
     assert_eq!(status.signal(), Some(libc::SIGINT), "应按 SIGINT 退出");
-    for (pty, original) in [(&mut input, before), (&mut other, other_before)] {
-        let after = termios_of(pty.slave_fd());
+    for ((pty, echoed), original) in ptys.into_iter().zip([before, other_before]) {
+        let after = termios_of(fd_after_exit(pty));
         assert!(
             original.c_lflag == after.c_lflag
                 && original.c_iflag == after.c_iflag
@@ -562,9 +581,8 @@ fn check_ctrl_c(separate: bool, echo: bool) {
                 && original.c_cc == after.c_cc,
             "中断后必须恢复原终端状态"
         );
-        let mut echoed = Vec::new();
-        pty.drain(&mut echoed);
-        assert!(!String::from_utf8_lossy(&echoed).contains(SYNTHETIC_CODE), "中断不得回显秘密");
+        pty.drain(echoed);
+        assert!(!String::from_utf8_lossy(echoed).contains(SYNTHETIC_CODE), "中断不得回显秘密");
     }
     assert!(!finish_pipe(stdout_buf.0, stdout_buf.1).contains(SYNTHETIC_CODE));
     assert!(!finish_pipe(stderr_buf.0, stderr_buf.1).contains(SYNTHETIC_CODE));

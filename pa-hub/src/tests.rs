@@ -269,7 +269,7 @@ struct TestHub {
 }
 
 impl TestHub {
-    /// 起一个 Hub。监听 socket 的收发缓冲都设小（接受的连接继承它们）：对方不读时内核里攒不了多少下行，
+    /// 起一个 Hub。监听 socket 的收发缓冲都设小（接受的连接跟着小，见 `sock::SOCK_BUF`）：对方不读时内核里攒不了多少下行，
     /// 对方灌数据时也攒不了多少上行（不然灌完了 Hub 还没读到，读的时候 pong 又能一个个及时发出去），
     /// 测得出 Hub 自己的写缓冲。
     async fn start() -> TestHub {
@@ -332,13 +332,63 @@ impl TestHub {
     }
 }
 
-/// `TestHub::start` 的监听：收发缓冲都是 8 KiB。
+/// `TestHub::start` 的监听：收发缓冲都是 8 KiB，对方不读就堵得住（`squeeze_peers`）。
 fn small_listener() -> tokio::net::TcpListener {
     let sock = tokio::net::TcpSocket::new_v4().unwrap();
     sock.set_send_buffer_size(8 << 10).unwrap();
     sock.set_recv_buffer_size(8 << 10).unwrap();
     sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    sock.listen(1024).unwrap()
+    let ln = sock.listen(1024).unwrap();
+    crate::testutil::squeeze_peers(ln.local_addr().unwrap());
+    ln
+}
+
+/// `testutil::squeeze_peers` 在这台机器的 macOS 上还管用。别的测试都靠它让「对方不读」堵住写的一方，系统升级以后要是
+/// 变了，先在这里挂，不用从那些超时里倒推。两种监听（8 KiB、`SOCK_BUF`）、对方接收缓冲 4 KiB：
+/// - 对方不读：写到写不动，一共不超过 Hub 的发送缓冲加 24 KiB，Hub 的发送队列里压着没发出去的；再等 7 秒也不多收。等这么久
+///   是因为不管用的时候，内核在五六秒时会再多收几 KB，按进度算的写超时就从头计时，只等一秒看不出来；
+/// - 对方每次读 4 KiB：最多读三次，Hub 就看得到一次进展（发送队列变短，或者又写得进去）。
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn squeezed_peer_blocks_writer() {
+    use tokio::io::AsyncReadExt;
+    async fn check(ln: tokio::net::TcpListener, snd: usize) {
+        let c = tokio::net::TcpSocket::new_v4().unwrap();
+        c.set_recv_buffer_size(4096).unwrap();
+        let mut c = c.connect(ln.local_addr().unwrap()).await.unwrap();
+        let (s, _) = ln.accept().await.unwrap();
+        sock::inherit_send_buf(&ln, &s);
+        let (hub, me) = (ln.local_addr().unwrap().port(), c.local_addr().unwrap().port());
+        // 一直写，写到连着 `idle` 都写不进去，返回写进去多少
+        let fill = async |idle: Duration| {
+            let mut n = 0;
+            while let Ok(r) = tokio::time::timeout(idle, s.writable()).await {
+                r.unwrap();
+                n += s.try_write(&[7u8; 4096]).unwrap_or(0);
+            }
+            n
+        };
+        // （Hub 的发送队列，对方的接收队列）
+        let held = || (sock::queues(hub, me).unwrap().0, sock::queues(me, hub).unwrap().1);
+        let total = fill(Duration::from_millis(300)).await;
+        let (tx, rx) = held();
+        eprintln!("发送缓冲 {snd}：对方不读，内核一共收下 {total}（发送队列 {tx}、接收队列 {rx}）");
+        assert_eq!(tx + rx, total, "写进去的都应在两头的内核里：发送队列 {tx}、接收队列 {rx}");
+        assert!(tx > 0 && total <= snd + (24 << 10), "对方不读，内核收下了 {total} 字节（发送队列 {tx}）");
+        assert_eq!((fill(Duration::from_secs(7)).await, held()), (0, (tx, rx)), "堵住以后又收下了");
+        let mut dry = 0;
+        for _ in 0..12 {
+            let before = held().0;
+            c.read_exact(&mut vec![0u8; crate::testutil::slow_read(4 << 10)]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let shrunk = held().0 < before;
+            dry = if fill(Duration::from_millis(20)).await > 0 || shrunk { 0 } else { dry + 1 };
+            assert!(dry < 3, "对方连着读了 {dry} 次 4 KiB，Hub 还看不到进展");
+        }
+    }
+    let prod = listen("127.0.0.1:0").await.unwrap();
+    crate::testutil::squeeze_peers(prod.local_addr().unwrap());
+    tokio::join!(check(small_listener(), 8 << 10), check(prod, SOCK_BUF as usize));
 }
 
 /// 测试用的 `serve` 参数：令牌是 `TOKEN`，管理令牌是 `ADMIN_TOKEN`，事件日志和库都在 `dir` 里。
@@ -370,6 +420,35 @@ async fn ws_dial(addr: SocketAddr, path_q: &str, rcvbuf: u32) -> tokio_tungsteni
     let sep = if path_q.contains('?') { '&' } else { '?' };
     let url = format!("ws://{addr}{path_q}{sep}k={TOKEN}");
     tokio_tungstenite::client_async(url, tcp).await.unwrap_or_else(|e| panic!("{path_q}: {e}")).0
+}
+
+/// `testutil::SinceProgress`：`new` 以前就收下的不算进展，不然第一次看得晚（机器卡了一下），量出来就偏短，下限误挂；
+/// `new` 以后对方的内核又收下字节，从那时重新算。
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn since_progress_counts_from_new() {
+    let ln = small_listener();
+    let c = tokio::net::TcpStream::connect(ln.local_addr().unwrap()).await.unwrap();
+    let (mut s, _) = ln.accept().await.unwrap();
+    let (hub, me) = (ln.local_addr().unwrap().port(), c.local_addr().unwrap().port());
+    // 写 100 字节，等对方的内核收下，一共 `held`
+    let mut feed = async |held: usize| {
+        s.write_all(&[7u8; 100]).await.unwrap();
+        let t = std::time::Instant::now();
+        while sock::queues(me, hub).unwrap().1 < held {
+            assert!(t.elapsed() < Duration::from_secs(5), "对方的内核没收下");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    feed(100).await;
+    let mut quiet = crate::testutil::SinceProgress::new(&c);
+    let wait = Duration::from_millis(300);
+    tokio::time::sleep(wait).await;
+    let first = quiet.elapsed();
+    assert!(first >= wait, "`new` 以前收下的被当成了进展：过了 {wait:?}，量出来 {first:?}");
+    feed(200).await;
+    let again = quiet.elapsed();
+    assert!(again < wait, "又收下了字节，应从这时重新算：量出来 {again:?}");
 }
 
 /// 回归：客户端一直发 ping、一个字节都不读。每个 ping 都要回 pong，tungstenite 默认不限写缓冲，
@@ -415,8 +494,12 @@ async fn ping_flood_does_not_grow_write_buffer() {
     assert!(bad.is_empty(), "写缓冲没有上限（或者一个 pong 都没回）：{bad:#?}");
 }
 
-/// 监听 socket 上设了收发缓冲（Linux 上 getsockopt 返回设的两倍，macOS 原样），
-/// 接受的连接继承它们。不设的话是系统默认（macOS 128 KiB，Linux 发送 16 KiB、接收 128 KiB），对不上。
+/// 监听 socket 上设了收发缓冲（Linux 上 getsockopt 返回设的两倍，macOS 原样）。不设的话是系统默认
+/// （macOS 128 KiB，Linux 发送 16 KiB、接收 128 KiB），对不上。接受的连接也要是这个大小：
+/// - Linux 的内核让连接继承，直接 accept 一条来看；
+/// - macOS 的内核按 MSS 重新算，靠 `sock::inherit_send_buf` 补设，所以要看真的走过 `run_http` 的连接（TURN 的 TCP 口在
+///   `turn_listen_follows_serve` 里看）。两种大小的监听都看：写死 `SOCK_BUF` 的话 8 KiB 那个对不上。只查发送缓冲：
+///   接收缓冲补设以后内核收下的反而更多，故意没设，读回来是内核自己定的约 320 KB，等不了监听的值。
 #[tokio::test]
 async fn listeners_set_socket_buffers() {
     let ln = listen("127.0.0.1:0").await.unwrap();
@@ -424,9 +507,21 @@ async fn listeners_set_socket_buffers() {
     let (snd, rcv) = sizes(socket2::SockRef::from(&ln));
     let ok = |n: usize| n == SOCK_BUF as usize || n == 2 * SOCK_BUF as usize;
     assert!(ok(snd) && ok(rcv), "监听：发送 {snd}、接收 {rcv}");
-    let _c = tokio::net::TcpStream::connect(ln.local_addr().unwrap()).await.unwrap();
-    let (a, _) = ln.accept().await.unwrap();
-    assert_eq!(sizes(socket2::SockRef::from(&a)), (snd, rcv), "接受的连接应继承监听的缓冲");
+    #[cfg(target_os = "linux")]
+    {
+        let _c = tokio::net::TcpStream::connect(ln.local_addr().unwrap()).await.unwrap();
+        let (a, _) = ln.accept().await.unwrap();
+        assert_eq!(sizes(socket2::SockRef::from(&a)), (snd, rcv), "接受的连接应继承监听的缓冲");
+    }
+    #[cfg(target_os = "macos")]
+    for (h, want) in [(TestHub::start_prod().await, SOCK_BUF as usize), (TestHub::start().await, 8 << 10)] {
+        // 握手的响应回来了，Hub 一定已经走过 accept 之后的那几步
+        let c = h.dial("/hub").await;
+        let (snd, _) = sock::conn_bufs(h.addr.port(), c.get_ref().local_addr().unwrap().port()).expect("Hub 手上的连接");
+        assert_eq!(snd, want, "Hub 手上的连接的发送缓冲应等于监听的");
+        drop(c);
+        h.stop().await;
+    }
     // IPv6 也走同一条路（本机没有 IPv6 回环就算了）
     if let Ok(l6) = listen("[::1]:0").await {
         let (snd, rcv) = sizes(socket2::SockRef::from(&l6));
@@ -754,14 +849,19 @@ async fn fill_conv_at(addr: SocketAddr, conv: &str, n: usize, body_len: usize) {
 ///   加上每秒看一次的粒度，最晚约 12 秒）。Linux 上它收到 RST，Hub 的端口上不留攥着数据的孤儿。
 ///
 /// 慢的每次都读空（一次读 64 KiB）：每次读完内核都通告整个窗口，Hub 马上发出一个窗口、对方确认，进展每 4 秒一次，
-/// 不靠零窗口探测（它的间隔按指数退避）。慢的连接一直攥在手里，查完连接数才关：关早了 Hub 马上看到 RST、摘掉它，
-/// 连接数就少了一条（之前这里先让读的任务结束、丢掉了连接再数，和 Hub 处理 RST 赛跑，时过时挂）。
+/// 不靠零窗口探测（它的间隔按指数退避）。macOS 上窗口再小也有约 18 KB，一次读空就不慢了：一次只读 8 KiB，正好每次都让
+/// Hub 看到一次进展（`testutil::squeeze_peers`、`slow_read`）；头 10 秒读走 24 KB，加上内核压着的约 53 KB，仍然不到一帧。
+///
+/// 慢的连接一直攥在手里，查完连接数才关：关早了 Hub 马上看到 RST、摘掉它，连接数就少了一条（之前这里先让读的任务结束、
+/// 丢掉了连接再数，和 Hub 处理 RST 赛跑，时过时挂）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn push_write_timeout_counts_progress() {
     use futures_util::SinkExt;
     use tokio::io::AsyncReadExt;
     const HOLD: Duration = Duration::from_secs(22);
-    let h = TestHub::start_prod().await;
+    let ln = listen("127.0.0.1:0").await.unwrap();
+    crate::testutil::squeeze_peers(ln.local_addr().unwrap());
+    let h = TestHub::start_on(ln).await;
     fill_conv(&h, "r6/backlog", 6).await;
     // 发布者的连接先走完，下面数连接数才只数两个订阅者
     let t = std::time::Instant::now();
@@ -773,11 +873,12 @@ async fn push_write_timeout_counts_progress() {
     let mut slow = h.dial_rcv("/hub", 4096).await;
     let mut deaf = h.dial_rcv("/hub", 4096).await;
     let t0 = std::time::Instant::now();
+    let mut quiet = crate::testutil::SinceProgress::new(deaf.get_ref());
     slow.send(TMsg::Text(hello("r6-slow").into())).await.unwrap();
     deaf.send(TMsg::Text(hello("r6-deaf").into())).await.unwrap();
     let reader = tokio::spawn(async move {
         // 绕过 tungstenite 直接读 socket：每 4 秒读空一次接收缓冲。连接还给调用方，由它决定什么时候关
-        let (mut got, mut buf) = (0usize, vec![0u8; 64 << 10]);
+        let (mut got, mut buf) = (0usize, vec![0u8; crate::testutil::slow_read(8 << 10)]);
         while t0.elapsed() < HOLD {
             match tokio::time::timeout(Duration::from_secs(3), slow.get_mut().read(&mut buf)).await {
                 Ok(Ok(0)) | Ok(Err(_)) => return (got, false, slow),
@@ -793,13 +894,14 @@ async fn push_write_timeout_counts_progress() {
         assert!(std::time::Instant::now() < deadline, "两条订阅没登记上");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // 聋的那条什么时候被断（连接数从 2 降到 1）、什么时候收到 RST
+    // 聋的那条什么时候被断（连接数从 2 降到 1）、那时离最后一次进展多久、什么时候收到 RST
     let mut cut = None;
     #[cfg(target_os = "linux")]
     let mut rst = None;
     while t0.elapsed() < HOLD {
+        let idle = quiet.elapsed();
         if cut.is_none() && h.app.hub.conns() < 2 {
-            cut = Some(t0.elapsed());
+            cut = Some((t0.elapsed(), idle));
         }
         #[cfg(target_os = "linux")]
         if rst.is_none()
@@ -815,9 +917,13 @@ async fn push_write_timeout_counts_progress() {
     assert!(alive && conns == 1, "慢但一直在读的订阅者不该被断（读到 {got} 字节，读的一边 alive={alive}，连接数 {conns}）");
     // 下限：一直读得到推送；上限：确实慢（`HOLD` 里读了不到一帧：原来按总时长算第一帧 10 秒都写不完，就断）
     assert!((8 << 10..80 << 10).contains(&got), "慢的 {HOLD:?} 读了 {got} 字节，应在 8 KiB 到 80 KiB 之间");
-    let cut = cut.expect("一个字节都不读的订阅者应在 10 秒左右被断开");
-    // 下限是语义要求（不早于 10 秒）；上限理论值约 12 秒，放宽到 15 秒给负载高的机器留余量
-    assert!(cut >= Duration::from_secs(10) && cut < Duration::from_secs(15), "聋的 {cut:?} 被断开，应在 10–12 秒");
+    let (cut, idle) = cut.expect("一个字节都不读的订阅者应在 10 秒左右被断开");
+    // 下限是语义要求（不早于 10 秒）；上限理论值约 12 秒，放宽到 15 秒给负载高的机器留余量。上限从最后一次进展算：macOS 的内核
+    // 过约 5 秒要是替它再收下一点零头，10 秒从那时重新计时，从头算就要 16 秒（`testutil::squeeze_peers`）
+    assert!(
+        cut >= Duration::from_secs(10) && idle < Duration::from_secs(15),
+        "聋的 {cut:?} 被断开，离最后一次进展 {idle:?}，应在 10–12 秒"
+    );
     #[cfg(target_os = "linux")]
     {
         let (at, e) = rst.expect("聋的应收到 RST");
@@ -919,7 +1025,7 @@ async fn slot_follows_memory(addr: SocketAddr, target: &str, slot: &Arc<Semaphor
 }
 
 /// 管理口 `/hub/stats` 的响应体按进度有写超时。请求者读完响应头就不读了：连着
-/// `ws::WRITE_TIMEOUT` 没有进展，Hub 断开（RST），名额回来，大约 10–12 秒。
+/// `ws::WRITE_TIMEOUT` 没有进展，Hub 断开（RST），名额回来，大约 10–12 秒，从最后一次进展算起（`testutil::SinceProgress`）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stalled_report_reader_loses_slot() {
     use tokio::io::AsyncReadExt;
@@ -932,7 +1038,7 @@ async fn stalled_report_reader_loses_slot() {
     let mut b = [0u8; 512];
     let n = c.read(&mut b).await.unwrap();
     assert!(b[..n].starts_with(b"HTTP/1.1 200"), "{}", String::from_utf8_lossy(&b[..n]));
-    let t = std::time::Instant::now();
+    let mut t = crate::testutil::SinceProgress::new(&c);
     while h.app.hub_stats_slot.available_permits() < REPORTS_AT_ONCE {
         assert!(t.elapsed() < ws::WRITE_TIMEOUT + Duration::from_secs(4), "/hub/stats：不读的请求者 {:?} 还占着名额", t.elapsed());
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1359,8 +1465,11 @@ async fn connections_are_tracked_until_handed_off() {
     use tokio::io::AsyncReadExt;
     let dir = crate::testutil::TempDir::new("pa-hub-main-test");
     let (app, _router) = build(&test_args(&dir)).unwrap();
-    let router = crate::ingress::router_with_extra(app.clone(), test_big_routes());
-    let ln = listen("127.0.0.1:0").await.unwrap();
+    let extra = test_big_routes();
+    #[cfg(target_os = "macos")]
+    let extra = extra.route("/_test/page22", axum::routing::get(|| async { vec![b'P'; 22 << 10] }));
+    let router = crate::ingress::router_with_extra(app.clone(), extra);
+    let ln = if cfg!(target_os = "macos") { small_listener() } else { listen("127.0.0.1:0").await.unwrap() };
     let addr = ln.local_addr().unwrap();
     let tasks = Tasks::default();
     let pools = linger_pools(&linger::Pool::authed(), &LOCAL, &tasks.lingers);
@@ -1388,11 +1497,16 @@ async fn connections_are_tracked_until_handed_off() {
     settle((3, 0), "再加一条 /hub").await;
     drop(idle);
     settle((2, 0), "没发请求的那条关了").await;
-    // 12 KiB 测试页、Connection: close，接收缓冲很小、不读：Hub 关的时候发送队列不空，交给 linger 任务
+    // 12 KiB 测试页、Connection: close，接收缓冲很小、不读：Hub 关的时候发送队列不空，交给 linger 任务。
+    // macOS 上对方不读，它的内核也会先收下 18 KiB（`small_listener` 里的 `squeeze_peers`），12 KiB 一下就全确认了：Hub 关得
+    // 稍晚一点，发送队列已经空了，照常直接关，不进 linger。所以换成 22 KiB：比 18 KiB 多，发送队列不管等多久都不空；比 18 KiB
+    // 加上 Hub 的 8 KiB 发送缓冲少，响应写得完，走得到关。监听口用 8 KiB 的：设了 `TCP_NOOPT`、发送缓冲又是 32 KiB 时，
+    // 发送队列不空就关写，内核会提前发 FIN，对方少读几 KB，Hub 那头一直等不到确认
+    let page = if cfg!(target_os = "macos") { "/_test/page22" } else { "/_test/page" };
     let sock = tokio::net::TcpSocket::new_v4().unwrap();
     sock.set_recv_buffer_size(2048).unwrap();
     let mut slow = sock.connect(addr).await.unwrap();
-    slow.write_all(format!("GET /_test/page?k={TOKEN} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    slow.write_all(format!("GET {page}?k={TOKEN} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
     settle((2, 1), "交给 linger 的那条").await;
     let mut sink = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(5), slow.read_to_end(&mut sink)).await;
@@ -1695,12 +1809,16 @@ async fn shutdown_flushes_pre_hello_close_reply() {
     let case_1b = async move {
         let dir = crate::testutil::TempDir::new("pa-hub-main-test");
         let a = test_args(&dir);
-        let tuning = Tuning { conn_exit: Duration::from_secs(12), shutdown_linger: Duration::from_secs(3), ..Tuning::DEFAULT };
+        // macOS 上内核过约 5 秒可能替不读的一方再收下一点零头，写超时从那时重新计时（`testutil::squeeze_peers`）。现在碰不到，但碰不
+        // 碰得到要看握手的应答有多长，测试管不住。碰上了 12 秒的期限会先到，停机照样 12.0 秒返回，漏了 abort 也看不出来，所以放长；
+        // 停机用了多久从最后一次进展算，上下限不变
+        let conn_exit = Duration::from_secs(if cfg!(target_os = "macos") { 25 } else { 12 });
+        let tuning = Tuning { conn_exit, shutdown_linger: Duration::from_secs(3), ..Tuning::DEFAULT };
         let (app, router) = build_tuned(&a, tuning).unwrap();
         let ln = small_listener();
         let addr = ln.local_addr().unwrap();
         let (quit_tx, quit_rx) = tokio::sync::oneshot::channel::<()>();
-        let run = tokio::spawn(async move {
+        let mut run = tokio::spawn(async move {
             let r = serve_on(&a, app, router, ln, async {
                 let _ = quit_rx.await;
             })
@@ -1712,11 +1830,16 @@ async fn shutdown_flushes_pre_hello_close_reply() {
         payload.extend_from_slice(&[0x88, 0x85, 0, 0, 0, 0, 0x03, 0xe8, b'b', b'y', b'e']);
         c.get_mut().write_all(&payload).await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let t0 = std::time::Instant::now();
+        let mut quiet = crate::testutil::SinceProgress::new(c.get_ref());
         quit_tx.send(()).unwrap();
         // 一直不读也不关：应等 WRITE_TIMEOUT（10s）后 ctl.abort() 直接发 RST、不进 3s 的 shutdown_linger
-        let (r, returned) = tokio::time::timeout(Duration::from_secs(16), run).await.expect("1b 停机没返回").unwrap();
-        let took = returned.duration_since(t0);
+        let (r, returned) = loop {
+            assert!(quiet.elapsed() < Duration::from_secs(16), "1b 停机没返回");
+            if let Ok(r) = tokio::time::timeout(Duration::from_millis(20), &mut run).await {
+                break r.unwrap();
+            }
+        };
+        let took = quiet.elapsed() - returned.elapsed();
         assert!(r.is_ok(), "{r:?}");
         assert!(
             (Duration::from_millis(9500)..Duration::from_millis(12200)).contains(&took),
@@ -1939,6 +2062,10 @@ fn free_udp_tcp_addr() -> (std::net::UdpSocket, std::net::SocketAddr) {
 /// 机制和修法：同号的 TCP 端口被别人的出站连接占作本地端口时，TURN 开 TCP 监听用的 `listen_on` 绑不上，
 /// 而同号的 UDP 端口照样空着——只探 UDP 的老写法会挑中这种端口，TURN 的 TCP 监听按设计静默跳过，测试连过去就被拒。
 /// `free_udp_tcp_addr` 两边都探，不会挑中它。
+///
+/// 上面说的是 Linux。macOS 上带 `SO_REUSEADDR` 的监听（`listen_on`）和那条出站连接可以共用一个端口，TURN 的 TCP 监听照开。
+/// 那就要确认开出来的监听是真的能用：出站连接还活着的时候，别的客户端连得进来、收发都通，那条出站连接也不受影响。
+/// 不成立的话 TURN 就是开着一个连不进去的口，还不报错。
 #[cfg(feature = "turn")]
 #[tokio::test]
 async fn turn_listen_port_pick_checks_tcp_too() {
@@ -1961,9 +2088,41 @@ async fn turn_listen_port_pick_checks_tcp_too() {
     // UDP 那一侧刚刚就绑上了（`probe` 一直攥着），所以只探 UDP 的老写法会把这个端口挑出来
     assert_eq!(probe.local_addr().unwrap(), a);
     // 可 TURN 开 TCP 监听用的 `listen_on` 绑不上（按设计只记一行 `turn_err` 并继续）
-    let e = crate::listen_on(a).unwrap_err();
-    assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}");
-    assert!(!tcp_same_port_free(a));
+    #[cfg(target_os = "linux")]
+    {
+        let e = crate::listen_on(a).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AddrInUse, "{e}");
+        assert!(!tcp_same_port_free(a));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::{Read, Write};
+        use tokio::io::AsyncReadExt;
+        let turn = crate::listen_on(a).expect("同号 TCP 被出站连接占着，TURN 的 TCP 监听应照样开得起来");
+        for _ in 0..8 {
+            let mut c = tokio::net::TcpStream::connect(a).await.expect("出站连接占着同一个端口时，客户端应连得进 TURN 的监听");
+            let (mut s, from) = tokio::time::timeout(Duration::from_secs(5), turn.accept()).await.expect("连上了却没交给监听").unwrap();
+            assert_eq!(from, c.local_addr().unwrap());
+            let mut b = [0u8; 4];
+            c.write_all(b"ping").await.unwrap();
+            s.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"ping");
+            s.write_all(b"pong").await.unwrap();
+            c.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"pong");
+        }
+        // 那条出站连接还通，收到的只有自己那条的数据
+        let (mut out, mut far) = (&_out, &_accepted.0);
+        out.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        far.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut b = [0u8; 4];
+        out.write_all(b"out!").unwrap();
+        far.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"out!");
+        far.write_all(b"far!").unwrap();
+        out.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"far!");
+    }
     // 新写法：取到的端口 UDP 一直攥在手里、同号 TCP 也绑得上
     let (held, good) = free_udp_tcp_addr();
     assert_ne!(good.port(), a.port());
@@ -2025,6 +2184,12 @@ async fn turn_listen_follows_serve() {
     let mut r = [0u8; 40];
     tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut r)).await.unwrap().unwrap();
     assert_eq!(crate::testutil::stun_parse_resp(&r), Some((tx, s.local_addr().unwrap())));
+    // TURN 的 TCP 口接受的连接，发送缓冲也要等于监听的（`listeners_set_socket_buffers` 看的是 HTTP 那条路）
+    #[cfg(target_os = "macos")]
+    {
+        let (snd, _) = sock::conn_bufs(free.port(), s.local_addr().unwrap().port()).expect("TURN 手上的连接");
+        assert_eq!(snd, SOCK_BUF as usize, "TURN 手上的 TCP 连接的发送缓冲应等于监听的");
+    }
     drop(s);
     // 被占的那个只是 UDP 没开，Hub 照常
     use futures_util::SinkExt;

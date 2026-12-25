@@ -253,8 +253,11 @@ impl UdpCli {
 
 // —— 把服务端到某个 TCP 客户端的下行写堵住 ——
 
-/// 不读的 TCP 客户端在连接前设的 `SO_RCVBUF`（Linux 记账翻倍成 8 KiB）。服务端这一侧的发送缓冲继承监听上设的 `SOCK_BUF`，
-/// 同样锁定、不自动调大，所以两端内核一共只能吞下几十 KB（远端 5.15 内核实测约 40 KB），和宿主机的 `tcp_rmem` 无关。
+/// 不读的 TCP 客户端在连接前设的 `SO_RCVBUF`（Linux 记账翻倍成 8 KiB）。服务端这一侧的发送缓冲等于监听上设的 `SOCK_BUF`：Linux 上
+/// 接受的连接继承，macOS 上由 `sock::inherit_send_buf` 补设（只补发送缓冲）。
+///
+/// Linux 上两端都锁定、不自动调大，所以内核一共只能吞下几十 KB（远端 5.15 内核实测约 40 KB），和宿主机的 `tcp_rmem` 无关。
+/// macOS 上连接前设的接收缓冲不算数，连上以后又变回三百多 KB，吞下的要多得多。
 const MIN_RCVBUF: u32 = 4096;
 
 /// 往中继地址 `ra` 持续灌 1200 字节的媒体，直到 `done` 成立；返回灌了多少个包。每批 8 个、批间 5 ms，名义约 1.9 MB/s，
@@ -557,6 +560,11 @@ const _: () = assert!(
 ///
 /// 这条用例只管「无权限包不扣已授权闸门的令牌、有权限的下行一个不少」；无权限闸门顶不顶得住固定速率的洪泛（容量）
 /// 由上面的编译期断言钉住。
+///
+/// macOS 上改成先后两段。那里的回环只有 127.0.0.1 一个能用的 IPv4 地址（127.0.0.2 绑不上），而权限只看 IP，所以同一时刻造不出
+/// 「有权限」和「没权限」两种来源：A 先不建权限，从 127.0.0.1 灌够、停下、等中继处理完，再给 127.0.0.1 建权限，B 才发那
+/// LEGIT 个。没权限的包只要扣过闸门的令牌，照样抓得到：灌的时候 `throttled` 就不是 0，后面的 LEGIT 个也收不齐。
+/// 没有查到的是「正在灌的时候，有权限的下行一个不少」，这一点只在 Linux 上查。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_unpermitted_flood_keeps_permitted_downlink() {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -575,6 +583,9 @@ async fn relay_unpermitted_flood_keeps_permitted_downlink() {
         LEGIT < RELAY_RECV.burst as usize && FLOOD_TARGET > 10 * RELAY_RECV.burst as u64,
         "有权限的下行要小于突发、洪泛量要远大于突发"
     );
+    /// 边灌边发有权限的下行（要有第二个回环地址），还是先灌完再发，见上面的说明。
+    const CONCURRENT: bool = cfg!(target_os = "linux");
+    const FLOOD_SRC: Ipv4Addr = if CONCURRENT { Ipv4Addr::new(127, 0, 0, 2) } else { Ipv4Addr::LOCALHOST };
     let relay_recv = RELAY_RECV;
     let lim = crate::turn::net::NetLimits { relay_recv, ..crate::turn::net::NetLimits::PROD };
     let t = Turn::start_with(Ipv4Addr::LOCALHOST, 4, lim);
@@ -583,9 +594,11 @@ async fn relay_unpermitted_flood_keeps_permitted_downlink() {
     let mut b = UdpCli::new(t.udp, t.cred("bob")).await;
     let rb = b.allocate().await;
     let (ras, rbs) = (ra.to_string(), rb.to_string());
-    a.ok(method::CREATE_PERMISSION, |tx| vec![xpeer(tx, &rbs)]).await;
+    if CONCURRENT {
+        a.ok(method::CREATE_PERMISSION, |tx| vec![xpeer(tx, &rbs)]).await;
+    }
     b.ok(method::CREATE_PERMISSION, |tx| vec![xpeer(tx, &ras)]).await;
-    // 洪泛线程：127.0.0.2 → A 的中继端口，闭环定速（在途不超过两批）
+    // 洪泛线程：FLOOD_SRC → A 的中继端口，闭环定速（在途不超过两批）
     let stop = Arc::new(AtomicBool::new(false));
     let sent = Arc::new(AtomicU64::new(0));
     // 最近一次等满 20 ms 时，灌包线程按「丢了」算、不再等的包数（当时在途的减去一批）。等超时就按它重新对齐，免得真丢了包
@@ -600,11 +613,11 @@ async fn relay_unpermitted_flood_keeps_permitted_downlink() {
         }
     }
     let _stop_on_drop = StopOnDrop(stop.clone());
-    let flood = {
+    let mut flood = Some({
         let (stop, sent, lost, sh) = (stop.clone(), sent.clone(), lost.clone(), t.sh.clone());
         std::thread::spawn(move || {
             let dropped = |sh: &Shared| sh.with_core(|s| s.n.get(C::NoPerm));
-            let s = std::net::UdpSocket::bind("127.0.0.2:0").expect("绑不上 127.0.0.2");
+            let s = std::net::UdpSocket::bind((FLOOD_SRC, 0)).unwrap_or_else(|e| panic!("绑不上 {FLOOD_SRC}：{e}"));
             let t0 = Instant::now();
             let base = dropped(&sh);
             let (mut n, mut gone) = (0u64, 0u64);
@@ -636,6 +649,50 @@ async fn relay_unpermitted_flood_keeps_permitted_downlink() {
             }
             (t0.elapsed(), dropped(&sh) - base)
         })
+    });
+    // 等灌够、停掉洪泛线程，返回它灌了多久、服务端处理了多少个
+    let mut finish_flood = async || {
+        // 灌到服务端确实处理够 FLOOD_TARGET 个无权限包为止，判定才有意义。闸门一旦被无权限包触发，这里当场失败
+        // （不等灌够：被闸门按批休眠以后就灌不够了，报的要是真正的原因）
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (np, th) = t.core(|s| (s.n.get(C::NoPerm), s.n.get(C::Throttled)));
+            assert_eq!(th, 0, "没权限的洪泛包不该消耗中继收包闸门的令牌（已处理 {np} 个无权限包）");
+            if np >= FLOOD_TARGET {
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "20 秒还没灌够 {FLOOD_TARGET} 个无权限包（只处理了 {np}，灌了 {}；灌包线程最近一次等满 20 ms 时按丢了算 {} 个，\
+                 可能被内核丢了，也可能只是中继被饿）",
+                sent.load(Ordering::Relaxed),
+                lost.load(Ordering::Relaxed)
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stop.store(true, Ordering::Relaxed);
+        flood.take().expect("洪泛只停一次").join().unwrap()
+    };
+    let flooded = if CONCURRENT {
+        None
+    } else {
+        let r = finish_flood().await;
+        // 收队列里剩下的没权限的包要先处理完：等建了权限再处理，它们就成了有权限的，占掉闸门的额度，把后面的 LEGIT 个挤丢。
+        // 真被内核丢了的永远不会到，所以半秒不再涨也算完（那时最多剩在途的两批，闸门的余量装得下）
+        let sent = sent.load(Ordering::Relaxed);
+        let no_perm = || t.core(|s| s.n.get(C::NoPerm));
+        let (mut np, mut since) = (no_perm(), Instant::now());
+        while np < sent && since.elapsed() < Duration::from_millis(500) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let now = no_perm();
+            if now != np {
+                (np, since) = (now, Instant::now());
+            }
+        }
+        let throttled = t.core(|s| s.n.get(C::Throttled));
+        assert_eq!(throttled, 0, "没权限的洪泛包不该消耗中继收包闸门的令牌（灌了 {sent} 个，处理了 {np} 个）");
+        a.ok(method::CREATE_PERMISSION, |tx| vec![xpeer(tx, &rbs)]).await;
+        Some(r)
     };
     // A 边收边数（不等洪泛停了再收：400 个包攒在 A 自己的接收缓冲里会被内核丢掉，量的就不是中继了）。收齐就退出，
     // 没收齐的由下面显式叫停（原来「1 秒收不到包就退出」，B 那边卡 1 秒就会少收、整条用例挂掉）
@@ -661,33 +718,18 @@ async fn relay_unpermitted_flood_keeps_permitted_downlink() {
             got
         })
     };
+    // 先灌后放行的时候这句立刻成立：早就灌够了
     t.until("无权限洪泛打起来了（no_perm 涨上来）", |s| s.n.get(C::NoPerm) >= 8 * BATCH).await;
-    // 洪泛期间 B 每 2ms 往 A 发一个（B 的中继 → A 的中继 → A）
+    // B 每 2ms 往 A 发一个（B 的中继 → A 的中继 → A）。Linux 上这时还在灌，macOS 上已经停了
     for i in 0..LEGIT {
         b.send_ind(ra, format!("legit-{i:04}").as_bytes()).await;
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-    // 灌到服务端确实处理够 FLOOD_TARGET 个无权限包为止，判定才有意义。闸门一旦被无权限包触发，这里当场失败
-    // （不等灌够：被闸门按批休眠以后就灌不够了，报的要是真正的原因）
-    let end = Instant::now() + Duration::from_secs(20);
-    loop {
-        let (np, th) = t.core(|s| (s.n.get(C::NoPerm), s.n.get(C::Throttled)));
-        assert_eq!(th, 0, "没权限的洪泛包不该消耗中继收包闸门的令牌（已处理 {np} 个无权限包）");
-        if np >= FLOOD_TARGET {
-            break;
-        }
-        assert!(
-            Instant::now() < end,
-            "20 秒还没灌够 {FLOOD_TARGET} 个无权限包（只处理了 {np}，灌了 {}；灌包线程最近一次等满 20 ms 时按丢了算 {} 个，\
-             可能被内核丢了，也可能只是中继被饿）",
-            sent.load(Ordering::Relaxed),
-            lost.load(Ordering::Relaxed)
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    stop.store(true, Ordering::Relaxed);
-    let (dur, flood_done) = flood.join().unwrap();
-    // 有权限的 LEGIT 个在灌够之前就发完了。收齐了读任务自己退出；10 秒只是兜底：真丢了的包永远不会到，到点叫停
+    let (dur, flood_done) = match flooded {
+        Some(r) => r,
+        None => finish_flood().await,
+    };
+    // 有权限的 LEGIT 个这时都发完了。收齐了读任务自己退出；10 秒只是兜底：真丢了的包永远不会到，到点叫停
     let got = match tokio::time::timeout(Duration::from_secs(10), &mut reader).await {
         Ok(r) => r.unwrap(),
         Err(_) => {

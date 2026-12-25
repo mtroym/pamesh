@@ -344,16 +344,11 @@ impl Wire {
                         let frame = Message::Close(Some(cf));
                         // 对方这时可能还在写（比如一条超限的消息写到一半）：直接关 socket 内核会回 RST、对方看不到关闭码
                         self.ctl.graceful();
-                        loop {
-                            sink.flush().await?;
-                            match sink.feed(frame.clone()).await {
-                                Err(e) if write_buffer_full(&e) => tokio::task::yield_now().await,
-                                r => {
-                                    r?;
-                                    break;
-                                }
-                            }
-                        }
+                        // 这里不像 `send` 那样满了重放：`feed` 只把这一帧存在 split 出来的写端手里，写缓冲放不放得下，要到下面
+                        // 那次 flush 才知道。那时再放一次也没用：tungstenite 写关闭帧之前就把状态改成「我们已经关了」，第二次
+                        // 只会得到 `SendAfterClosing`。真放不下就按写失败断开
+                        sink.flush().await?;
+                        sink.feed(frame).await?;
                         self.close_step.store(STEP_OUR_QUEUED, Ordering::SeqCst);
                     }
                 }

@@ -760,6 +760,9 @@ async fn sig_bytes_isolated_between_token_and_members() {
     let e = net.roster.new_add(&net.dev, n3.member(Kind::Node), 3).unwrap();
     net.push(e).await;
     net.caught_up().await;
+    // 下面不读的连接（只有令牌的、认证过的）都要真的堵住，信令才会留在队列里占着额度。macOS 的内核一条连接能收下三百多 KB，
+    // 不这样设，信令和大消息全进了内核，哪份额度都用不满
+    crate::testutil::squeeze_peers(net.addr);
     let addr = net.addr;
 
     // 12 条只有令牌的连接冒用 `n2` 的 cid、带 `caps:["sig"]`，完全不读（队列每条 64 帧，12 条足够装下 > 1 MiB）
@@ -938,6 +941,8 @@ async fn web_member_denied_relay_and_gets_half_shares() {
         net.dev_ws.send(Message::Text(m.to_string().into())).await.unwrap();
         while next(&mut net.dev_ws).await["t"] != "ack" {}
     }
+    // 不这样设，macOS 的内核一条连接能收下三百多 KB，3 条大消息堵不住，信令占不满额度
+    crate::testutil::squeeze_peers(addr);
     let c2 = chal(addr, &net.n2).await;
     let mut stuck_n2 = Vec::new();
     for _ in 0..8 {

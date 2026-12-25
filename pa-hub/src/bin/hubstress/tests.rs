@@ -125,6 +125,13 @@ async fn trickle_write_sees_rst() {
     sleep(Duration::from_millis(200)).await;
     let first = put(&mut h.s, b"y").await;
     assert!(first.is_err(), "对方 RST 以后第一次写应该出错：{first:?}");
+    // macOS 上写只报 EPIPE，不清 socket 上的错误（`Held::reset` 照样看得到 RST）。这里先替它读走，后面 `hold` 才和 Linux 上一样，
+    // 只能从 trickle 的写里知道对方 RST 了
+    #[cfg(not(target_os = "linux"))]
+    {
+        let left = h.tcp().take_error().unwrap().map(|e| e.kind());
+        assert_eq!(left, Some(io::ErrorKind::ConnectionReset), "写不清 socket 上的错误，RST 应该还在");
+    }
     assert!(h.tcp().take_error().unwrap().is_none(), "RST 应该已经被写吃掉了");
     let ct = Cycles::default();
     ct.conns.fetch_add(1, Ordering::Relaxed);

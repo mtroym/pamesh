@@ -390,7 +390,7 @@ Hub 一侧写的是字面量（`pa_hub::relay::Relay::arrive`、`Relay::wait`、
 | Relay 墓碑 | `pa_hub::relay::MAX_TOMBS` = 65536 个，按 `tomb_bytes` 算（存 rid 的 64 位带密钥哈希，到期时刻按 `TOMB_TICK_MS` = 100 毫秒的刻度存） | 不超过 2.5 MiB | `pa_hub::relay::state` |
 | 未升级的 HTTP 连接 | 每条读缓冲 `pa_hub::budget::MAX_HTTP_BUF` = 16 KiB；直连口 TLS 待发密文 `TLS_SEND_BUF` = 16 KiB；排队数 `LOCAL.pending` = 1024、`PUBLIC.pending` = 64（每来源 16）、`ACME.pending` = 32（每来源 8）、`ADMIN.pending` = 8 | | `pa_hub::budget` |
 | lingering close 池 | `pa_hub::linger::AUTHED_SLOTS` = 52，加 `pa_hub::budget::LOCAL`、`PUBLIC`、`ACME` 各自的 `linger` = 4；管理口（`--admin-listen`）另有单独的 `pa_hub::budget::ADMIN.linger` = 2 | 主入口合计不超过 64 条（断言只管这四项）；开了管理口再加 2 条，共 66 条（`ADMIN.linger` 单独断言不超过 4） | `pa_hub::budget` |
-| 内核 socket 缓冲 | `pa_hub::sock::SOCK_BUF`（`SO_SNDBUF`、`SO_RCVBUF`） | 每条连接各 32 KiB | `pa_hub::budget` |
+| 内核 socket 缓冲 | `pa_hub::sock::SOCK_BUF`（`SO_SNDBUF`、`SO_RCVBUF`） | 每条连接各 32 KiB；macOS 上只有发送缓冲是这个数，接收缓冲由系统定，不受 `SOCK_BUF` 限制 | `pa_hub::budget` |
 | SQLite 页缓存 | `pa_hub::store::CACHE_KIB` | 1 MiB | `pa_hub::budget` |
 | `/hub/stats` 报表 | `pa_hub::budget::REPORTS_AT_ONCE` = 1 个在途请求，每页 `pa_hub::store::PAGE_ROWS` = 256 行 | | `pa_hub::budget` |
 | STUN 来源表（每个地址族一张） | `pa_hub::stun::MAX_SOURCES` = 3584，按 `TABLE_CAP` = 2 × `MAX_SOURCES` 一次分配好、以后不再分配，按 `table_bytes` 算 | 每张不超过 265 KiB | `pa_hub::stun` |

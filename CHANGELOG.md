@@ -58,6 +58,8 @@
 ### 修复
 
 - 跑在 macOS 上的 Hub 发完 `Connection: close` 的响应不再把连接 RST 掉：以前对方可能收不全，或者读到 `connection reset`。
+- 跑在 macOS 上的 Hub，每条 TCP 连接（HTTP 口和 TURN 的 TCP 口）的内核发送缓冲现在真的是 32 KiB：macOS 不把监听口设的缓冲传给接受的连接，
+  以前本机回环上每条是约 64 KiB，对方不读时多压一倍数据。接收缓冲在 macOS 上仍由系统定，接受以后再设内核收下的反而更多。Linux 不受影响。
 
 ### 文档
 

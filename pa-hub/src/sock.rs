@@ -35,7 +35,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::task::task_tracker::TaskTrackerToken;
 
-/// 监听 socket 的发送和接收缓冲（`SO_SNDBUF` / `SO_RCVBUF`，32 KiB），在 listen 之前设，接受的连接继承。
+/// 监听 socket 的发送和接收缓冲（`SO_SNDBUF` / `SO_RCVBUF`，32 KiB），在 listen 之前设。Linux 上接受的连接继承这两个值；
+/// macOS 上不一定（见 `inherit_send_buf`），所以 accept 之后要把发送缓冲补设一次。
 pub(crate) const SOCK_BUF: u32 = 32 << 10;
 
 /// Linux `TCP_USER_TIMEOUT`（90 秒）：给半开连接和零窗口孤儿的寿命兜底。
@@ -78,6 +79,21 @@ pub(crate) fn listen_on(a: SocketAddr) -> io::Result<TcpListener> {
     s.set_recv_buffer_size(SOCK_BUF)?;
     s.bind(a)?;
     s.listen(1024)
+}
+
+/// 把监听口的发送缓冲补设到刚接受的连接上（每处 accept 之后都要调）。Linux 上连接本来就继承，不用做。
+///
+/// macOS 的内核按 MSS 重新算接受的连接的缓冲：本机回环（MSS 16332）上，监听口设 8 KiB 还是 32 KiB，读回来都是发送 65328、
+/// 接收 326640。对方不读时 Hub 这头每条连接就多压着一倍以上的数据，`SOCK_BUF` 这个上限等于没有。
+/// 值从监听口现读，不写死 `SOCK_BUF`：监听口设成多少，连接就是多少。
+///
+/// 接收缓冲故意不补设：在 macOS 上接受以后再设 `SO_RCVBUF`，内核收下的反而更多。实测对方一直灌、Hub 不读时，不设收下约 315 KB，
+/// 设成 8 KiB 或 32 KiB 收下约 525–550 KB。
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn inherit_send_buf(ln: &TcpListener, sock: &TcpStream) {
+    if let Ok(n) = socket2::SockRef::from(ln).send_buffer_size() {
+        let _ = socket2::SockRef::from(sock).set_send_buffer_size(n);
+    }
 }
 
 /// accept 之后配置 TCP keepalive、TCP_NODELAY 与 Linux `TCP_USER_TIMEOUT`。
@@ -414,6 +430,56 @@ pub(crate) fn queues(lport: u16, rport: u16) -> Option<(usize, usize)> {
         }
     }
     None
+}
+
+/// 单测用：把本进程开着的 TCP socket 一个个交给 `f`，直到它返回 Some。macOS 没有 /proc/net/tcp；测试和 Hub 在同一个进程里，
+/// 两头的 socket 都在 fd 表里，产品代码不用为测试留口子。
+#[cfg(all(test, target_os = "macos"))]
+#[allow(unsafe_code)]
+pub(crate) fn find_sock<T>(mut f: impl FnMut(&socket2::Socket) -> Option<T>) -> Option<T> {
+    use std::os::fd::BorrowedFd;
+    for e in std::fs::read_dir("/dev/fd").ok()?.flatten() {
+        let Some(fd) = e.file_name().to_str().and_then(|n| n.parse().ok()) else { continue };
+        // SAFETY:`f` 只拿它调 getsockname / getpeername / getsockopt / setsockopt，先认地址再动。这个号要是刚被别的线程关掉、
+        // 或者换成了别的文件，这几个调用只会报错，或者地址对不上，不会读写它
+        let s = unsafe { BorrowedFd::borrow_raw(fd) };
+        let s = socket2::SockRef::from(&s);
+        if s.r#type().ok() == Some(socket2::Type::STREAM)
+            && let Some(t) = f(&s)
+        {
+            return Some(t);
+        }
+    }
+    None
+}
+
+/// 单测用：本进程里 `lport` → `rport` 那条还没断的连接，交给 `f`。
+#[cfg(all(test, target_os = "macos"))]
+fn with_conn<T>(lport: u16, rport: u16, f: impl Fn(&socket2::Socket) -> Option<T>) -> Option<T> {
+    let port = |a: io::Result<socket2::SockAddr>| a.ok().and_then(|a| a.as_socket()).map(|a| a.port());
+    find_sock(|s| if port(s.local_addr()) == Some(lport) && port(s.peer_addr()) == Some(rport) { f(s) } else { None })
+}
+
+/// 同上面 Linux 的 `queues`：`lport` → `rport` 那条连接的（发送队列里没被确认的，接收队列里还没被应用读走的）字节数，
+/// 看 `SO_NWRITE` 和 `SO_NREAD`。只找得到本进程里还开着、没断的连接。
+#[cfg(all(test, target_os = "macos"))]
+#[allow(unsafe_code)]
+pub(crate) fn queues(lport: u16, rport: u16) -> Option<(usize, usize)> {
+    use std::os::fd::AsRawFd;
+    let int = |s: &socket2::Socket, opt| {
+        let mut n: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY:fd 由借来的 `s` 持有；只写传进去的 int
+        let r = unsafe { libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, opt, (&mut n as *mut libc::c_int).cast(), &mut len) };
+        (r == 0).then_some(n.max(0) as usize)
+    };
+    with_conn(lport, rport, |s| Some((int(s, libc::SO_NWRITE)?, int(s, libc::SO_NREAD)?)))
+}
+
+/// 单测用：`lport` → `rport` 那条连接的 (`SO_SNDBUF`, `SO_RCVBUF`)。看的是真的走过 `run_http`、`tcp_accept` 的连接。
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn conn_bufs(lport: u16, rport: u16) -> Option<(usize, usize)> {
+    with_conn(lport, rport, |s| Some((s.send_buffer_size().ok()?, s.recv_buffer_size().ok()?)))
 }
 
 /// 单测用：本机 `port` 上 fd 已经关了、还攥着没被确认的数据的连接（/proc/net/tcp{,6} 里状态是 FIN_WAIT1、
